@@ -106,15 +106,15 @@ impl OperationType {
         }
     }
     pub fn is_global(&self) -> bool {
-        match self {
+        matches!(
+            self,
             OperationType::StartAll
-            | OperationType::PauseAll
-            | OperationType::ResumeAll
-            | OperationType::CancelAll
-            | OperationType::ChangeConcurrency(_)
-            | OperationType::SetRateLimit(_) => true,
-            _ => false,
-        }
+                | OperationType::PauseAll
+                | OperationType::ResumeAll
+                | OperationType::CancelAll
+                | OperationType::ChangeConcurrency(_)
+                | OperationType::SetRateLimit(_)
+        )
     }
 }
 

@@ -75,7 +75,7 @@ impl From<tokio::sync::broadcast::error::SendError<crate::base::enums::ProgressE
     }
 }
 
-#[cfg(feature = "tui")]
+#[cfg(feature = "cli")]
 impl From<indicatif::style::TemplateError> for Error {
     fn from(e: indicatif::style::TemplateError) -> Self {
         Error::new(ErrorKind::IndicatifTemplateError(e))
@@ -104,7 +104,7 @@ pub enum ErrorKind {
     TokioBroadcastSendError(
         tokio::sync::broadcast::error::SendError<crate::base::enums::ProgressEvent>,
     ),
-    #[cfg(feature = "tui")]
+    #[cfg(feature = "cli")]
     IndicatifTemplateError(indicatif::style::TemplateError),
 }
 
@@ -120,7 +120,7 @@ impl std::fmt::Debug for ErrorKind {
             ErrorKind::TokioMpscSendError(e) => write!(f, "TokioMpscSendError: {}", e),
             ErrorKind::TokioBroadcastSendError(e) => write!(f, "TokioBroadcastSendError: {}", e),
 
-            #[cfg(feature = "tui")]
+            #[cfg(feature = "cli")]
             ErrorKind::IndicatifTemplateError(e) => write!(f, "{}", e),
         }
     }
@@ -137,7 +137,7 @@ impl std::fmt::Display for ErrorKind {
             ErrorKind::ChronoParseError(e) => write!(f, "{}", e),
             ErrorKind::TokioMpscSendError(e) => write!(f, "TokioMpscSendError: {}", e),
             ErrorKind::TokioBroadcastSendError(e) => write!(f, "TokioBroadcastSendError: {}", e),
-            #[cfg(feature = "tui")]
+            #[cfg(feature = "cli")]
             ErrorKind::IndicatifTemplateError(e) => write!(f, "{}", e),
         }
     }

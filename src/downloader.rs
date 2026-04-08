@@ -55,19 +55,19 @@ impl Downloader {
     pub async fn transition_state(&self, new_state: DownloaderState) -> Result<()> {
         let mut current = self.state.write().await;
 
-        let valid = match (*current, new_state) {
-            (DownloaderState::Idle, DownloaderState::Idle) => true,
-            (DownloaderState::Idle, DownloaderState::Running) => true,
-            (DownloaderState::Running, DownloaderState::Suspended) => true,
-            (DownloaderState::Suspended, DownloaderState::Running) => true,
-            (DownloaderState::Stopped, DownloaderState::Idle) => true,
-            (_, DownloaderState::Stopped) => true,
-            _ => false,
-        };
+        let valid = matches!(
+            (*current, new_state),
+            (DownloaderState::Idle, DownloaderState::Idle)
+                | (DownloaderState::Idle, DownloaderState::Running)
+                | (DownloaderState::Running, DownloaderState::Suspended)
+                | (DownloaderState::Suspended, DownloaderState::Running)
+                | (DownloaderState::Stopped, DownloaderState::Idle)
+                | (_, DownloaderState::Stopped)
+        );
 
         if valid {
             *current = new_state;
-            self.state_notifier.send(new_state.clone()).ok();
+            self.state_notifier.send(new_state).ok();
             Ok(())
         } else {
             Err(format!("Cannot transition from {:?} to {:?}", *current, new_state).into())
@@ -113,22 +113,17 @@ impl Downloader {
         )
         .await;
 
-        for resolved in resolved_resources.iter() {
-            match resolved {
-                Ok(resolved) => {
-                    let task = state.tasks.iter().find(|t| t.url == resolved.url);
-                    match task {
-                        Some(t) => {
-                            if t.state != TaskState::Completed || t.state != TaskState::Canceled {
-                                optimized.push(DownloadResource::Resolved(resolved.clone()));
-                            }
-                        }
-                        None => {
-                            optimized.push(DownloadResource::Resolved(resolved.clone()));
-                        }
+        for resolved in resolved_resources.iter().flatten() {
+            let task = state.tasks.iter().find(|t| t.url == resolved.url);
+            match task {
+                Some(t) => {
+                    if t.state != TaskState::Completed || t.state != TaskState::Canceled {
+                        optimized.push(DownloadResource::Resolved(resolved.clone()));
                     }
                 }
-                Err(_) => {}
+                None => {
+                    optimized.push(DownloadResource::Resolved(resolved.clone()));
+                }
             }
         }
 
@@ -345,47 +340,46 @@ impl Downloader {
         let save_interval = tokio::time::Duration::from_secs(1);
         let mut last_save = tokio::time::Instant::now();
 
-        let task_id: u32;
-        match resource.clone() {
+        let task_id = match resource.clone() {
             DownloadResource::Url(url) => {
                 // 根据字符串生成随机3232
-                task_id = generate_task_id(&url);
+                generate_task_id(&url)
             }
             DownloadResource::Id(id) => {
                 // 尝试解析为u32，否则根据字符串生成随机u32
-                task_id = id.parse().unwrap_or_else(|_| generate_task_id(&id));
+                id.parse().unwrap_or_else(|_| generate_task_id(&id))
             }
             DownloadResource::Params(params) => {
                 // 根据拼接后的字符串生成随机3232
                 // task_id = generate_task_id(&params.join(""));
                 // 尝试解析第一个值为u32，否则根据拼接后的字符串生成随机u32
-                task_id = params[0]
+                params[0]
                     .parse()
-                    .unwrap_or_else(|_| generate_task_id(&params.join("")));
+                    .unwrap_or_else(|_| generate_task_id(&params.join("")))
             }
             DownloadResource::HashMap(hashmap) => {
                 // 根据拼接后值的字符串生成随机3232
                 // task_id = generate_task_id(&hashmap.values().cloned().collect::<Vec<_>>().join(""));
                 // 尝试解析第一个id键的值为u32，否则根据拼接后的字符串生成随机u32
-                task_id = hashmap
+                hashmap
                     .get("id")
                     .unwrap_or(&"".to_string())
                     .parse()
                     .unwrap_or_else(|_| {
                         generate_task_id(&hashmap.values().cloned().collect::<Vec<_>>().join(""))
-                    });
+                    })
             }
             DownloadResource::Resolved(resolved) => {
                 // 直接使用resolved的id
-                task_id = resolved.id;
+                resolved.id
             }
-        }
+        };
 
         let resolved = self.resolver.resolve(&resource).await?;
 
         let mut pre_request = self.client.get(resolved.url.as_str());
 
-        if resolved.headers.len() > 0 {
+        if !resolved.headers.is_empty() {
             for (key, value) in resolved.headers.iter() {
                 pre_request = pre_request.header(key, value);
             }
@@ -446,7 +440,7 @@ impl Downloader {
             request = request.header("Range", format!("bytes={}-", current_len));
         }
 
-        if resolved.headers.len() > 0 {
+        if !resolved.headers.is_empty() {
             for (key, value) in resolved.headers.iter() {
                 request = request.header(key, value);
             }
@@ -750,7 +744,7 @@ impl Downloader {
                 downloaded_bytes: progress.bytes_downloaded,
                 total_bytes: progress.total_bytes,
                 file_path: task.file_path.clone(),
-                state: task.state.read().await.clone(),
+                state: *task.state.read().await,
             };
             task_states.push(task_state);
         }
@@ -866,19 +860,23 @@ pub async fn quick_download_multi(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::reporters::tui::TuiReporter;
     use crate::resolvers::url::UrlResolver;
     use tokio::sync::Mutex;
 
+    #[cfg(feature = "cli")]
+    use crate::reporters::tui::TuiReporter;
+
+    #[cfg(feature = "cli")]
     #[tokio::test]
     async fn test_download_single() {
         let options = DownloadOptions::default().with_save_path("fetch".to_string());
 
-        let resources = vec![
+        let resources = [
             DownloadResource::Url("https://www.google.com".to_string()),
             DownloadResource::Url("https://www.bing.com".to_string()),
             DownloadResource::Url("https://www.baidu.com".to_string()),
-        ];
+        ]
+        .to_vec();
 
         let downloader = Downloader::new(
             options,
@@ -891,6 +889,7 @@ mod tests {
             .unwrap();
     }
 
+    #[cfg(feature = "cli")]
     #[tokio::test]
     async fn test_download_multi() {
         let options = DownloadOptions::default().with_save_path("fetch".to_string());
@@ -906,6 +905,8 @@ mod tests {
         );
         downloader.start(resources).await.unwrap();
     }
+
+    #[cfg(feature = "cli")]
     #[tokio::test]
     async fn test_download_control() {
         let options = DownloadOptions::default()

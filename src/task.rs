@@ -61,19 +61,19 @@ impl DownloadTask {
             return Ok(());
         }
 
-        let valid = match (*current, new_state) {
-            (TaskState::Paused, TaskState::Downloading) => true,
-            (TaskState::Paused, TaskState::Paused) => true,
-            (TaskState::Paused, TaskState::Pending) => true,
-            (TaskState::Pending, TaskState::Paused) => true,
-            (TaskState::Pending, TaskState::Downloading) => true,
-            (TaskState::Downloading, TaskState::Paused) => true,
-            (TaskState::Downloading, TaskState::Completed) => true,
-            (TaskState::Failed, _) => true,
-            (_, TaskState::Failed) => true,
-            (_, TaskState::Canceled) => true,
-            _ => false,
-        };
+        let valid = matches!(
+            (*current, new_state),
+            (TaskState::Paused, TaskState::Downloading)
+                | (TaskState::Paused, TaskState::Paused)
+                | (TaskState::Paused, TaskState::Pending)
+                | (TaskState::Pending, TaskState::Paused)
+                | (TaskState::Pending, TaskState::Downloading)
+                | (TaskState::Downloading, TaskState::Paused)
+                | (TaskState::Downloading, TaskState::Completed)
+                | (TaskState::Failed, _)
+                | (_, TaskState::Failed)
+                | (_, TaskState::Canceled)
+        );
 
         if valid {
             *current = new_state;

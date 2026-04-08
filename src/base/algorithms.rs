@@ -13,8 +13,7 @@ use std::time::Duration;
 pub fn rate(downloaded: u64, elapsed: Duration) -> f64 {
     let elapsed = elapsed.as_secs_f64();
     let downloaded = downloaded as f64;
-    let rate = downloaded / elapsed;
-    rate
+    downloaded / elapsed
 }
 
 // 函数二：计算剩余时间
@@ -39,8 +38,7 @@ pub fn remaining_time(downloaded: u64, total: u64, elapsed: Duration) -> Duratio
 pub fn progress(downloaded: u64, total: u64) -> f64 {
     let downloaded = downloaded as f64;
     let total = total as f64;
-    let progress = downloaded / total;
-    progress
+    downloaded / total
 }
 
 // 函数四：计算下载速度、剩余时间、下载进度
@@ -141,7 +139,7 @@ pub async fn auto_filename(resolved: &ResolvedResource, meta: &DownloadMeta) -> 
     // 从 URL 路径获取文件名
     if let Some(url_filename) = reqwest::Url::parse(&resolved.url).ok().and_then(|u| {
         u.path_segments()
-            .and_then(|s| s.last().map(|s| s.to_string()))
+            .and_then(|mut s| s.next_back().map(|s| s.to_string()))
     }) {
         if url_filename.is_empty() {
             return generate_random_filename(meta);
@@ -217,7 +215,7 @@ pub async fn custom_filename(
     let context = TemplateContext {
         url: &resolved.url,
         domain: domain.as_deref(),
-        filename: meta.suggested_filename.as_deref().unwrap_or_else(|| "file"),
+        filename: meta.suggested_filename.as_deref().unwrap_or("file"),
         extension: meta
             .suggested_filename
             .as_ref()
@@ -238,9 +236,7 @@ pub async fn custom_filename(
     // println!("Template: {}", template);
     // println!("Context: {:?}", context);
     // 渲染模板
-    let raw_name = renderer
-        .render_path_template(template, &context)
-        .map_err(|e| e)?;
+    let raw_name = renderer.render_path_template(template, &context)?;
 
     // println!("Raw name: {}", raw_name);
 
@@ -261,9 +257,7 @@ pub async fn custom_directory(
     context: &TemplateContext<'_>,
     renderer: &TemplateRenderer,
 ) -> Result<PathBuf> {
-    let dir_path = renderer
-        .render_path_template(template, context)
-        .map_err(|e| e)?;
+    let dir_path = renderer.render_path_template(template, context)?;
 
     // 清理路径中的非法字符
     let sanitized_path = sanitize_path(&dir_path)?;

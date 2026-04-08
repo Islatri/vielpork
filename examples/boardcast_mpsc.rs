@@ -2,7 +2,7 @@ use vielpork::base::enums::{DownloadResource, ProgressEvent};
 use vielpork::base::structs::DownloadOptions;
 use vielpork::downloader::Downloader;
 use vielpork::error::Result;
-use vielpork::reporters::cli_boardcast_mpsc::CliReporterBoardcastMpsc;
+use vielpork::reporters::boardcast_mpsc::ReporterBoardcastMpsc;
 use vielpork::resolvers::url::UrlResolver;
 
 use std::sync::Arc;
@@ -13,7 +13,7 @@ async fn main() -> Result<()> {
     let options: DownloadOptions = DownloadOptions::default()
         .with_save_path("fetch".to_string())
         .with_concurrency(3);
-    let reporter = Arc::new(CliReporterBoardcastMpsc::new(128));
+    let reporter = Arc::new(ReporterBoardcastMpsc::new(128));
 
     let downloader = Arc::new(Mutex::new(Downloader::new(
         options,

@@ -4,7 +4,7 @@ use crate::base::traits::{ProgressReporter, ResultReporter};
 use crate::error::Result;
 use async_trait::async_trait;
 
-#[cfg(feature = "tui")]
+#[cfg(feature = "cli")]
 use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -13,7 +13,7 @@ use tokio::sync::Mutex;
 const MAX_CONCURRENT_BARS: usize = 10;
 
 // TUI 实现
-#[cfg(feature = "tui")]
+#[cfg(feature = "cli")]
 #[derive(Debug)]
 pub struct TuiReporter {
     mp: MultiProgress,
@@ -42,19 +42,19 @@ impl TuiReporter {
             bars.retain(|_, bar| !bar.is_finished());
         }
 
-        bars.entry(task_id)
-            .or_insert_with(|| {
-                let bar = ProgressBar::new(total);
-                // 关键修改：将进度条添加到 MultiProgress 系统
-                let bar = self.mp.add(bar); // 这行是核心修改
-                bar.set_style(ProgressStyle::with_template(&format!(
-                    "{{spinner:.green}} [{{bar:.cyan/blue}}] {{bytes}}/{{total_bytes}} ({}) {{msg}}",
-                    task_id
-                ))
-                .unwrap_or(ProgressStyle::default_bar())
-                .progress_chars("#>-"));
-                bar
-            });
+        bars.entry(task_id).or_insert_with(|| {
+            let bar = ProgressBar::new(total);
+            // 关键修改：将进度条添加到 MultiProgress 系统
+            let bar = self.mp.add(bar); // 这行是核心修改
+            bar.set_style(
+                ProgressStyle::with_template(
+                    &format!("{{spinner:.green}} [{{bar:.cyan/blue}}] {{bytes}}/{{total_bytes}} ({}) {{msg}}", task_id)
+                )
+                    .unwrap_or(ProgressStyle::default_bar())
+                    .progress_chars("#>-")
+            );
+            bar
+        });
 
         bars.get(&task_id).unwrap_or(&ProgressBar::hidden()).clone()
     }
@@ -102,37 +102,50 @@ impl ProgressReporter for TuiReporter {
             match result {
                 DownloadResult::Success { path, duration, .. } => {
                     // 条的颜色变成绿色，还是#>-
-                    bar.set_style(ProgressStyle::with_template(&format!(
-                        "{{spinner:.green}} [{{bar:.green/blue}}] {{bytes}}/{{total_bytes}} ({}): {{msg}}",
-                        task_id
-                    ))?.progress_chars("#>-"));
+                    bar.set_style(
+                        ProgressStyle::with_template(
+                            &format!("{{spinner:.green}} [{{bar:.green/blue}}] {{bytes}}/{{total_bytes}} ({}): {{msg}}", task_id)
+                        )?.progress_chars("#>-")
+                    );
                     let success_message = format!(
                         "✅ Done in {}s, saved to {}",
                         duration.as_secs(),
                         path.display()
                     );
-                    bar.finish_with_message(success_message)
+                    bar.finish_with_message(success_message);
                 }
                 DownloadResult::Failed { error, .. } => {
                     // 条变成红色
-                    bar.set_style(ProgressStyle::default_bar().template(&format!(
-                        "{{spinner:.red}} [{{bar:.red/blue}}] {{bytes}}/{{total_bytes}} ({}): {{msg}}",
-                        task_id
-                    ))?.progress_chars("#>-"));
+                    bar.set_style(
+                        ProgressStyle::default_bar()
+                            .template(
+                                &format!("{{spinner:.red}} [{{bar:.red/blue}}] {{bytes}}/{{total_bytes}} ({}): {{msg}}", task_id)
+                            )?
+                            .progress_chars("#>-")
+                    );
                     let error_message = format!("❌ Error: {}", error);
-                    bar.abandon_with_message(error_message)
+                    bar.abandon_with_message(error_message);
                 }
                 DownloadResult::Canceled => {
                     // 条变成黄色
-                    bar.set_style(ProgressStyle::default_bar().template(&format!(
-                        "{{spinner:.red}} [{{bar:.yellow/blue}}] {{bytes}}/{{total_bytes}} ({}): {{msg}}",
-                        task_id
-                    ))?.progress_chars("#>-"));
-                    bar.abandon_with_message("⛔ Canceled")
+                    bar.set_style(
+                        ProgressStyle::default_bar()
+                            .template(
+                                &format!("{{spinner:.red}} [{{bar:.yellow/blue}}] {{bytes}}/{{total_bytes}} ({}): {{msg}}", task_id)
+                            )?
+                            .progress_chars("#>-")
+                    );
+                    bar.abandon_with_message("⛔ Canceled");
                 }
             }
         }
         Ok(())
+    }
+}
+
+impl Default for TuiReporter {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

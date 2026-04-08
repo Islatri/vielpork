@@ -5,11 +5,11 @@ use crate::error::Result;
 use async_trait::async_trait;
 
 #[derive(Debug, Clone)]
-pub struct CliReporterBoardcastMpsc {
+pub struct ReporterBoardcastMpsc {
     inner_tx: tokio::sync::broadcast::Sender<ProgressEvent>,
     buffer_size: usize,
 }
-impl CliReporterBoardcastMpsc {
+impl ReporterBoardcastMpsc {
     pub fn new(buffer_size: usize) -> Self {
         let (inner_tx, _) = tokio::sync::broadcast::channel(buffer_size);
         Self {
@@ -53,7 +53,7 @@ impl CliReporterBoardcastMpsc {
 }
 
 #[async_trait]
-impl ProgressReporter for CliReporterBoardcastMpsc {
+impl ProgressReporter for ReporterBoardcastMpsc {
     async fn start_task(&self, task_id: u32, total: u64) -> Result<()> {
         self.send(ProgressEvent::Start { task_id, total }).await?;
         Ok(())
@@ -75,7 +75,7 @@ impl ProgressReporter for CliReporterBoardcastMpsc {
 }
 
 #[async_trait]
-impl ResultReporter for CliReporterBoardcastMpsc {
+impl ResultReporter for ReporterBoardcastMpsc {
     async fn operation_result(
         &self,
         operation: OperationType,

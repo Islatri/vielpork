@@ -14,6 +14,12 @@ impl UrlResolver {
     }
 }
 
+impl Default for UrlResolver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[async_trait]
 impl ResourceResolver for UrlResolver {
     async fn resolve(&self, resource: &DownloadResource) -> Result<ResolvedResource> {
