@@ -16,8 +16,8 @@ type DownloadConfig = (String, PathBuf, u32, u64, bool, Option<String>, u32);
     name = "vielpork-cli",
     version = "0.1.3",
     author = "Hako Chest <zoneherobrine@gmail.com>",
-    about = "A high-performance multi-threaded HTTP downloader",
-    long_about = "vielpork is a high-performance multi-threaded HTTP downloader with extensible reporting and resolution strategies."
+    about = "A concurrent HTTP file downloader",
+    long_about = "vielpork is a concurrent HTTP file downloader with extensible reporting and resolution strategies."
 )]
 struct Cli {
     #[command(subcommand)]
