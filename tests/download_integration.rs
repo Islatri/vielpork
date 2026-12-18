@@ -1,0 +1,356 @@
+mod common;
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use common::{HttpResponse, RecordedEvent, TempDir, TestReporter, TestServer};
+use vielpork::base::algorithms::generate_task_id;
+use vielpork::base::enums::{DownloadResource, DownloadResult, TaskState};
+use vielpork::base::structs::DownloadOptions;
+use vielpork::downloader::{Downloader, download_urls};
+use vielpork::resolvers::url::UrlResolver;
+use vielpork::task::{PersistentState, TaskStateRecord};
+
+fn downloader(options: DownloadOptions, reporter: &TestReporter) -> Downloader {
+    Downloader::new(
+        options,
+        Box::new(UrlResolver::new()),
+        Box::new(reporter.clone()),
+    )
+    .expect("build downloader")
+}
+
+fn success(events: &[RecordedEvent]) -> Option<(std::path::PathBuf, u64)> {
+    events.iter().find_map(|event| match event {
+        RecordedEvent::Finish {
+            result: DownloadResult::Success { path, size, .. },
+            ..
+        } => Some((path.clone(), *size)),
+        _ => None,
+    })
+}
+
+fn options_in(dir: &TempDir) -> DownloadOptions {
+    DownloadOptions::default().with_save_path(dir.path().to_string_lossy().to_string())
+}
+
+#[tokio::test]
+async fn downloads_file_and_reports_success_without_leaving_state() {
+    let server = TestServer::start(|request| {
+        assert_eq!(request.method, "GET");
+        HttpResponse::ok("hello world")
+    });
+    let dir = TempDir::new();
+    let reporter = TestReporter::new();
+    let downloader = downloader(options_in(&dir), &reporter);
+
+    let url = server.url("/file.txt");
+    let expected_task_id = generate_task_id(&url);
+    let result = downloader
+        .download_multi(vec![DownloadResource::Url(url)])
+        .await;
+    assert!(result.is_ok(), "download failed: {:?}", result.err());
+    assert_eq!(
+        std::fs::read_to_string(dir.join("file.txt")).unwrap(),
+        "hello world"
+    );
+    assert!(!dir.join("downloading.json").exists());
+
+    let events = reporter.events();
+    assert!(events.iter().any(|event| matches!(
+        event,
+        RecordedEvent::Start { task_id, total }
+            if *task_id == expected_task_id && *total == 11
+    )));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        RecordedEvent::Update { task_id, bytes }
+            if *task_id == expected_task_id && *bytes == 11
+    )));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        RecordedEvent::Finish { task_id, .. } if *task_id == expected_task_id
+    )));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        RecordedEvent::Operation { code: 200, message } if message.contains("All Tasks Completed")
+    )));
+    let (path, size) = success(&events).expect("success finish event");
+    assert_eq!(size, 11);
+    assert_eq!(path, dir.join("file.txt"));
+}
+
+#[tokio::test]
+async fn streamed_response_without_content_length_is_not_reported_as_empty_success() {
+    let server =
+        TestServer::start(|_request| HttpResponse::ok("streamed body").without_content_length());
+    let dir = TempDir::new();
+    let reporter = TestReporter::new();
+    let downloader = downloader(options_in(&dir), &reporter);
+
+    let result = downloader
+        .download_multi(vec![DownloadResource::Url(server.url("/stream.txt"))])
+        .await;
+    assert!(result.is_ok(), "download failed: {:?}", result.err());
+    assert_eq!(
+        std::fs::read_to_string(dir.join("stream.txt")).unwrap(),
+        "streamed body"
+    );
+    let (_, size) = success(&reporter.events()).expect("success finish event");
+    assert_eq!(size, 13);
+}
+
+#[tokio::test]
+async fn hostile_content_disposition_is_sanitized_into_save_directory() {
+    let server = TestServer::start(|request| match request.path.as_str() {
+        "/download" => HttpResponse::ok("safe").header(
+            "Content-Disposition",
+            r#"attachment; filename="../../pwned.txt""#,
+        ),
+        _ => HttpResponse::status(404, "not found"),
+    });
+    let dir = TempDir::new();
+    let save_dir = dir.join("save");
+    let reporter = TestReporter::new();
+    let options = DownloadOptions::default().with_save_path(save_dir.to_string_lossy().to_string());
+    let downloader = downloader(options, &reporter);
+
+    let result = downloader
+        .download_multi(vec![DownloadResource::Url(server.url("/download"))])
+        .await;
+    assert!(result.is_ok(), "download failed: {:?}", result.err());
+    assert_eq!(
+        std::fs::read_to_string(save_dir.join("pwned.txt")).unwrap(),
+        "safe"
+    );
+    assert!(!dir.join("pwned.txt").exists());
+    let (path, _) = success(&reporter.events()).expect("success finish event");
+    assert!(path.starts_with(&save_dir));
+}
+
+#[tokio::test]
+async fn url_filename_is_percent_decoded_before_sanitizing() {
+    let server = TestServer::start(|_request| HttpResponse::ok("data"));
+    let dir = TempDir::new();
+    let reporter = TestReporter::new();
+    let downloader = downloader(options_in(&dir), &reporter);
+
+    let result = downloader
+        .download_multi(vec![DownloadResource::Url(
+            server.url("/files/hello%20world.txt"),
+        )])
+        .await;
+    assert!(result.is_ok(), "download failed: {:?}", result.err());
+    assert_eq!(
+        std::fs::read_to_string(dir.join("hello world.txt")).unwrap(),
+        "data"
+    );
+}
+
+#[tokio::test]
+async fn resume_uses_range_and_appends_remaining_bytes() {
+    let seen_ranges: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let server_ranges = Arc::clone(&seen_ranges);
+    let server = TestServer::start(move |request| {
+        let range = request.header("range").map(str::to_string);
+        server_ranges
+            .lock()
+            .expect("range log lock")
+            .push(range.clone());
+        if range.as_deref() == Some("bytes=5-") {
+            HttpResponse::status(206, " world").header("Content-Range", "bytes 5-10/11")
+        } else {
+            HttpResponse::ok("hello world")
+        }
+    });
+    let dir = TempDir::new();
+    std::fs::write(dir.join("file.bin"), "hello").unwrap();
+    let reporter = TestReporter::new();
+    let options = options_in(&dir).with_resume_download(true);
+    let downloader = downloader(options, &reporter);
+
+    let result = downloader
+        .download_multi(vec![DownloadResource::Url(server.url("/file.bin"))])
+        .await;
+    assert!(result.is_ok(), "download failed: {:?}", result.err());
+    assert_eq!(
+        std::fs::read_to_string(dir.join("file.bin")).unwrap(),
+        "hello world"
+    );
+    assert!(
+        seen_ranges
+            .lock()
+            .expect("range log lock")
+            .iter()
+            .any(|range| range.as_deref() == Some("bytes=5-"))
+    );
+    let (_, size) = success(&reporter.events()).expect("success finish event");
+    assert_eq!(size, 11);
+}
+
+#[tokio::test]
+async fn resume_restarts_when_server_ignores_range() {
+    let server = TestServer::start(|_request| HttpResponse::ok("hello world"));
+    let dir = TempDir::new();
+    std::fs::write(dir.join("file.bin"), "hello").unwrap();
+    let reporter = TestReporter::new();
+    let options = options_in(&dir).with_resume_download(true);
+    let downloader = downloader(options, &reporter);
+
+    let result = downloader
+        .download_multi(vec![DownloadResource::Url(server.url("/file.bin"))])
+        .await;
+    assert!(result.is_ok(), "download failed: {:?}", result.err());
+    assert_eq!(
+        std::fs::read_to_string(dir.join("file.bin")).unwrap(),
+        "hello world"
+    );
+}
+
+#[tokio::test]
+async fn resume_disabled_overwrites_existing_file() {
+    let server = TestServer::start(|request| {
+        assert!(
+            request.header("range").is_none(),
+            "resume_download=false must not send a Range header"
+        );
+        HttpResponse::ok("hello world")
+    });
+    let dir = TempDir::new();
+    std::fs::write(dir.join("file.bin"), "XXXXXXXXXXXXXXXXXXXX").unwrap();
+    let reporter = TestReporter::new();
+    let downloader = downloader(options_in(&dir), &reporter);
+
+    let result = downloader
+        .download_multi(vec![DownloadResource::Url(server.url("/file.bin"))])
+        .await;
+    assert!(result.is_ok(), "download failed: {:?}", result.err());
+    assert_eq!(
+        std::fs::read_to_string(dir.join("file.bin")).unwrap(),
+        "hello world"
+    );
+}
+
+#[tokio::test]
+async fn retries_transient_server_errors() {
+    let request_count = Arc::new(AtomicUsize::new(0));
+    let server_count = Arc::clone(&request_count);
+    let server = TestServer::start(move |_request| {
+        let request_number = server_count.fetch_add(1, Ordering::SeqCst) + 1;
+        if request_number <= 2 {
+            HttpResponse::status(500, "temporary failure")
+        } else {
+            HttpResponse::ok("recovered")
+        }
+    });
+    let dir = TempDir::new();
+    let reporter = TestReporter::new();
+    let mut options = options_in(&dir);
+    options.max_retries = 2;
+    let downloader = downloader(options, &reporter);
+
+    let result = downloader
+        .download_multi(vec![DownloadResource::Url(server.url("/flaky.txt"))])
+        .await;
+    assert!(
+        result.is_ok(),
+        "download failed: {:?}, requests: {}, events: {:?}",
+        result.err(),
+        request_count.load(Ordering::SeqCst),
+        reporter.events()
+    );
+    // Two failed probe requests, one successful probe and the final body request.
+    assert_eq!(request_count.load(Ordering::SeqCst), 4);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("flaky.txt")).unwrap(),
+        "recovered"
+    );
+    assert!(success(&reporter.events()).is_some());
+}
+
+#[tokio::test]
+async fn download_urls_convenience_does_not_hang_while_state_is_idle() {
+    let server = TestServer::start(|_request| HttpResponse::ok("idle state works"));
+    let dir = TempDir::new();
+    let reporter = TestReporter::new();
+    let options = options_in(&dir);
+
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        download_urls(
+            vec![DownloadResource::Url(server.url("/idle.txt"))],
+            options,
+            Box::new(UrlResolver::new()),
+            Box::new(reporter),
+        ),
+    )
+    .await;
+    let result = result.expect("download_urls hung");
+    assert!(result.is_ok(), "download failed: {:?}", result.err());
+    assert_eq!(
+        std::fs::read_to_string(dir.join("idle.txt")).unwrap(),
+        "idle state works"
+    );
+}
+
+#[tokio::test]
+async fn empty_download_without_existing_state_file_succeeds() {
+    let dir = TempDir::new();
+    let reporter = TestReporter::new();
+    let downloader = downloader(options_in(&dir), &reporter);
+    assert!(downloader.download_multi(Vec::new()).await.is_ok());
+    assert!(!dir.join("downloading.json").exists());
+}
+
+#[tokio::test]
+async fn zero_concurrency_is_rejected() {
+    let dir = TempDir::new();
+    let reporter = TestReporter::new();
+    let mut options = options_in(&dir);
+    options.concurrency = 0;
+    let downloader = downloader(options, &reporter);
+    let error = downloader.download_multi(Vec::new()).await.unwrap_err();
+    assert!(error.to_string().contains("concurrency"));
+}
+
+#[tokio::test]
+async fn optimize_resources_skips_only_completed_and_canceled_urls() {
+    let reporter = TestReporter::new();
+    let downloader = downloader(DownloadOptions::default(), &reporter);
+    let record = |id: u32, url: &str, state: TaskState| TaskStateRecord {
+        id,
+        url: url.to_string(),
+        downloaded_bytes: 1,
+        total_bytes: 1,
+        file_path: std::path::PathBuf::from("file.bin"),
+        state,
+    };
+    let state = PersistentState::new(vec![
+        record(1, "https://example.com/done", TaskState::Completed),
+        record(2, "https://example.com/canceled", TaskState::Canceled),
+        record(3, "https://example.com/pending", TaskState::Pending),
+    ]);
+    let resources = vec![
+        DownloadResource::Url("https://example.com/done".into()),
+        DownloadResource::Url("https://example.com/canceled".into()),
+        DownloadResource::Url("https://example.com/pending".into()),
+        DownloadResource::Url("https://example.com/new".into()),
+    ];
+
+    let optimized = downloader.optimize_resources(resources, state).await;
+    let urls: Vec<String> = optimized
+        .into_iter()
+        .map(|resource| match resource {
+            DownloadResource::Resolved(resolved) => resolved.url,
+            other => panic!("expected resolved resource, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        urls,
+        vec![
+            "https://example.com/pending".to_string(),
+            "https://example.com/new".to_string()
+        ]
+    );
+}
