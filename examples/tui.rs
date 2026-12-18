@@ -20,7 +20,7 @@ async fn main() -> Result<()> {
         options,
         Box::new(UrlResolver::new()),
         Box::new(TuiReporter::new()),
-    )));
+    )?));
 
     let resources = vec![
         DownloadResource::Url("https://example.com".to_string()),
@@ -28,9 +28,7 @@ async fn main() -> Result<()> {
         DownloadResource::Url("https://example.com".to_string()),
         DownloadResource::Url("https://example.com".to_string()),
         DownloadResource::Url("https://example.com".to_string()),
-        DownloadResource::Url("https://example.com".to_string()), // DownloadResource::Url("https://example.com".to_string()),
-                                                                  // DownloadResource::Url("https://example.com".to_string()),
-                                                                  // DownloadResource::Url("https://example.com".to_string()),
+        DownloadResource::Url("https://example.com".to_string()),
     ];
 
     let downloader_clone = Arc::clone(&downloader);
@@ -40,47 +38,8 @@ async fn main() -> Result<()> {
             .await
             .start(resources)
             .await
-            .unwrap();
+            .expect("failed to start downloader");
     });
-
-    // tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
-    // downloader.lock().await.pause().await?;
-    // println!("Paused");
-    // println!("Resuming in 2 seconds");
-    // tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
-    // println!("Resuming");
-    // println!("");
-    // println!("");
-    // downloader.lock().await.resume().await?;
-
-    // tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
-    // downloader.lock().await.pause().await?;
-    // println!("Paused");
-    // println!("Resuming in 2 seconds");
-    // println!("");
-    // println!("");
-    // tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
-    // println!("Resuming");
-    // println!("");
-    // println!("");
-    // downloader.lock().await.resume().await?;
-
-    // tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
-
-    // println!("");
-    // println!("");
-
-    // println!("");
-    // println!("");
-    // println!("");
-    // println!("");
-    // println!("");
-    // println!("");
-    // println!("");
-
-    // println!("");
-    // println!("");
-    // downloader.lock().await.stop().await?;
 
     tokio::time::sleep(tokio::time::Duration::from_secs(10)).await;
 

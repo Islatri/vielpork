@@ -8,12 +8,48 @@ use crate::base::enums::TaskState;
 use crate::base::structs::DownloadProgress;
 use crate::error::Result;
 
-#[derive(Serialize, Deserialize)]
+/// Version written into `downloading.json`.
+///
+/// Missing `version` fields (legacy state files) deserialize as `0` and are
+/// still accepted. Readers reject versions newer than this constant.
+pub const CURRENT_STATE_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersistentState {
+    /// Format version; `0` means a legacy file written before versioning.
+    #[serde(default)]
+    pub version: u32,
     pub tasks: Vec<TaskStateRecord>,
 }
 
-#[derive(Serialize, Deserialize)]
+impl PersistentState {
+    pub fn new(tasks: Vec<TaskStateRecord>) -> Self {
+        Self {
+            version: CURRENT_STATE_VERSION,
+            tasks,
+        }
+    }
+
+    /// Parse and validate a persisted state document.
+    pub fn from_json(contents: &str) -> Result<Self> {
+        let state: Self = serde_json::from_str(contents)?;
+        if state.version > CURRENT_STATE_VERSION {
+            return Err(format!(
+                "Unsupported download state version {} (maximum supported: {})",
+                state.version, CURRENT_STATE_VERSION
+            )
+            .into());
+        }
+        Ok(state)
+    }
+
+    /// Serialize the state document written to `downloading.json`.
+    pub fn to_json(&self) -> Result<String> {
+        Ok(serde_json::to_string(self)?)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskStateRecord {
     pub id: u32,
     pub url: String,
@@ -104,5 +140,56 @@ impl DownloadTask {
     }
     pub fn task_id(&self) -> u32 {
         self.id
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::base::enums::TaskState;
+
+    fn sample() -> PersistentState {
+        PersistentState::new(vec![TaskStateRecord {
+            id: 42,
+            url: "https://example.com/文件.bin".to_string(),
+            downloaded_bytes: 7,
+            total_bytes: 11,
+            file_path: PathBuf::from("downloads/文件.bin"),
+            state: TaskState::Paused,
+        }])
+    }
+
+    #[test]
+    fn state_round_trip_is_lossless() {
+        let state = sample();
+        let json = state.to_json().unwrap();
+        let parsed = PersistentState::from_json(&json).unwrap();
+        assert_eq!(state, parsed);
+        assert_eq!(parsed.version, CURRENT_STATE_VERSION);
+    }
+
+    #[test]
+    fn legacy_state_without_version_is_accepted() {
+        let legacy = r#"{"tasks":[{"id":1,"url":"https://example.com/a","downloaded_bytes":1,"total_bytes":2,"file_path":"a","state":"Pending"}]}"#;
+        let parsed = PersistentState::from_json(legacy).unwrap();
+        assert_eq!(parsed.version, 0);
+        assert_eq!(parsed.tasks.len(), 1);
+        assert_eq!(parsed.tasks[0].state, TaskState::Pending);
+    }
+
+    #[test]
+    fn newer_state_version_is_rejected() {
+        let json = format!(r#"{{"version":{},"tasks":[]}}"#, CURRENT_STATE_VERSION + 1);
+        let err = PersistentState::from_json(&json).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Unsupported download state version")
+        );
+    }
+
+    #[test]
+    fn malformed_state_is_rejected() {
+        assert!(PersistentState::from_json("not json").is_err());
+        assert!(PersistentState::from_json(r#"{"version":1}"#).is_err());
     }
 }

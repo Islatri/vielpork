@@ -4,17 +4,36 @@
 //!
 //! ## 示例
 //!
-//! ```ignore
-//! let renderer = TemplateRenderer::new();
-//! let context = TemplateContext::new(
-//!     "https://example.com/file.zip",
-//!     "example.com",
-//!     "file.zip",
-//!     "zip",
-//!     &meta,
-//!     Utc::now(),
-//! );
-//! let result = renderer.render_path_template("{{date}}/{{domain}}/{{filename}}", &context)?;
+//! ```no_run
+//! use chrono::Utc;
+//! use vielpork::base::structs::DownloadMeta;
+//! use vielpork::error::Result;
+//! use vielpork::template::{TemplateContext, TemplateRenderer};
+//!
+//! fn main() -> Result<()> {
+//!     let meta = DownloadMeta {
+//!         content_type: Some("application/zip".to_string()),
+//!         etag: None,
+//!         last_modified: None,
+//!         expected_size: Some(1024),
+//!         suggested_filename: Some("file.zip".to_string()),
+//!         download_start: Some(Utc::now()),
+//!         checksum: None,
+//!     };
+//!     let renderer = TemplateRenderer::new();
+//!     let context = TemplateContext::new(
+//!         "https://example.com/file.zip",
+//!         Some("example.com"),
+//!         "file.zip",
+//!         Some("zip"),
+//!         &meta,
+//!         Utc::now(),
+//!     );
+//!     let result =
+//!         renderer.render_path_template("{{date}}/{{domain}}/{{filename}}", &context)?;
+//!     println!("{result}");
+//!     Ok(())
+//! }
 //! ```
 
 use crate::base::structs::DownloadMeta;

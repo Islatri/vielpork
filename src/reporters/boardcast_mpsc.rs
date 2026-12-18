@@ -11,6 +11,9 @@ pub struct ReporterBoardcastMpsc {
 }
 impl ReporterBoardcastMpsc {
     pub fn new(buffer_size: usize) -> Self {
+        // tokio's channels panic on a zero capacity; treat 0 as the smallest
+        // usable buffer instead of making an untrusted config crash the caller.
+        let buffer_size = buffer_size.max(1);
         let (inner_tx, _) = tokio::sync::broadcast::channel(buffer_size);
         Self {
             inner_tx,
@@ -30,9 +33,8 @@ impl ReporterBoardcastMpsc {
                             break;
                         }
                     }
-                    Err(_) => {
-                        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
         });
@@ -42,7 +44,10 @@ impl ReporterBoardcastMpsc {
 
     // 发送事件的方法
     pub async fn send(&self, event: ProgressEvent) -> Result<usize> {
-        self.inner_tx.send(event)?;
+        // `broadcast::Sender::send` reports an error when nobody is listening.
+        // A reporter without subscribers is still valid, so treat that as a
+        // successful no-op rather than failing the download.
+        let _ = self.inner_tx.send(event);
         Ok(self.inner_tx.receiver_count())
     }
 
@@ -91,5 +96,42 @@ impl ResultReporter for ReporterBoardcastMpsc {
         })
         .await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn zero_buffer_size_does_not_panic() {
+        let reporter = ReporterBoardcastMpsc::new(0);
+        reporter
+            .start_task(1, 10)
+            .await
+            .expect("sending without subscribers is allowed");
+    }
+
+    #[tokio::test]
+    async fn subscriber_receives_events_and_stream_ends_when_reporter_drops() {
+        let reporter = ReporterBoardcastMpsc::new(8);
+        let mut rx = reporter.subscribe_mpsc();
+
+        reporter.start_task(1, 10).await.unwrap();
+        match rx.recv().await {
+            Some(ProgressEvent::Start { task_id, total }) => {
+                assert_eq!(task_id, 1);
+                assert_eq!(total, 10);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        drop(reporter);
+        let closed = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await;
+        assert!(
+            matches!(closed, Ok(None)),
+            "stream should close: {closed:?}"
+        );
     }
 }

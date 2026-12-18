@@ -19,7 +19,7 @@ async fn main() -> Result<()> {
         options,
         Box::new(UrlResolver::new()),
         Box::new((*reporter).clone()),
-    )));
+    )?));
 
     let mut rx = reporter.subscribe_mpsc();
 
@@ -77,7 +77,7 @@ async fn main() -> Result<()> {
             .await
             .start(resources)
             .await
-            .unwrap();
+            .expect("failed to start downloader");
     });
 
     tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;

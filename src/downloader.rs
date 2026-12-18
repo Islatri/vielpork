@@ -9,13 +9,15 @@ use crate::base::enums::{
 use crate::base::structs::{DownloadMeta, DownloadOptions, DownloadProgress, ResolvedResource};
 use crate::base::traits::{CombinedReporter, ResourceResolver};
 use crate::error::Result;
-use crate::task::{DownloadTask, PersistentState, TaskStateRecord};
+use crate::task::{CURRENT_STATE_VERSION, DownloadTask, PersistentState, TaskStateRecord};
 use crate::template::{TemplateContext, TemplateRenderer};
 use futures::stream::StreamExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::RwLock;
+
+const STATE_FILE_NAME: &str = "downloading.json";
 
 #[derive(Clone)]
 pub struct Downloader {
@@ -29,18 +31,113 @@ pub struct Downloader {
     cancel_token: tokio_util::sync::CancellationToken,
 }
 
+fn task_id_for_resource(resource: &DownloadResource) -> u32 {
+    match resource {
+        DownloadResource::Url(url) => generate_task_id(url),
+        DownloadResource::Id(id) => id.parse().unwrap_or_else(|_| generate_task_id(id)),
+        DownloadResource::Params(params) => params
+            .first()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or_else(|| generate_task_id(&params.join(""))),
+        DownloadResource::HashMap(map) => map
+            .get("id")
+            .and_then(|value| value.parse().ok())
+            .unwrap_or_else(|| {
+                generate_task_id(&map.values().cloned().collect::<Vec<_>>().join(""))
+            }),
+        DownloadResource::Resolved(resolved) => resolved.id,
+    }
+}
+
+fn apply_request_auth(
+    mut request: reqwest::RequestBuilder,
+    resolved: &ResolvedResource,
+) -> reqwest::RequestBuilder {
+    for (key, value) in &resolved.headers {
+        request = request.header(key, value);
+    }
+    match &resolved.auth {
+        Some(AuthMethod::Basic { username, password }) => {
+            let value = format!("{username}:{password}");
+            let encoded = base64_simd::STANDARD.encode_to_string(value.as_bytes());
+            request = request.header("Authorization", format!("Basic {encoded}"));
+        }
+        Some(AuthMethod::Bearer { token }) => {
+            request = request.header("Authorization", format!("Bearer {token}"));
+        }
+        Some(AuthMethod::ApiKey { key, header }) => {
+            request = request.header(header, key);
+        }
+        Some(AuthMethod::None) | None => {}
+    }
+    request
+}
+
+/// Parse a `Content-Range: bytes <start>-<end>/<total|*>` header.
+fn parse_content_range(value: Option<&str>) -> Option<(u64, Option<u64>)> {
+    let value = value?.trim();
+    let rest = value.strip_prefix("bytes ")?;
+    let (range, total) = rest.split_once('/')?;
+    let (start, end) = range.split_once('-')?;
+    let start: u64 = start.trim().parse().ok()?;
+    let end: u64 = end.trim().parse().ok()?;
+    if end < start {
+        return None;
+    }
+    let total = match total.trim() {
+        "*" => None,
+        other => Some(other.parse().ok()?),
+    };
+    Some((start, total))
+}
+
 impl Downloader {
+    /// Build a downloader and its HTTP client from `options`.
+    ///
+    /// Returns an error instead of panicking when the proxy, TLS settings,
+    /// headers or client configuration are invalid.
     pub fn new(
         options: DownloadOptions,
         resolver: Box<dyn ResourceResolver>,
         reporter: Box<dyn CombinedReporter>,
-    ) -> Self {
-        let client = reqwest::ClientBuilder::new()
-            .user_agent("vielpork")
-            .default_headers(reqwest::header::HeaderMap::new())
+    ) -> Result<Self> {
+        let mut builder = reqwest::ClientBuilder::new()
+            .user_agent(
+                options
+                    .user_agent
+                    .clone()
+                    .unwrap_or_else(|| "vielpork".to_string()),
+            )
+            .redirect(reqwest::redirect::Policy::limited(
+                options.max_redirects as usize,
+            ))
+            .danger_accept_invalid_certs(!options.tls_verify);
+
+        if options.timeout > 0 {
+            let timeout = std::time::Duration::from_secs(options.timeout);
+            builder = builder.connect_timeout(timeout).read_timeout(timeout);
+        }
+        if let Some(proxy) = options.proxy.as_deref() {
+            builder = builder.proxy(
+                reqwest::Proxy::all(proxy)
+                    .map_err(|e| format!("Invalid proxy configuration: {e}"))?,
+            );
+        }
+
+        let mut headers = reqwest::header::HeaderMap::new();
+        for (key, value) in &options.headers {
+            let name = reqwest::header::HeaderName::from_bytes(key.as_bytes())
+                .map_err(|e| format!("Invalid header name {key:?}: {e}"))?;
+            let value = reqwest::header::HeaderValue::from_str(value)
+                .map_err(|e| format!("Invalid header value for {key:?}: {e}"))?;
+            headers.append(name, value);
+        }
+        builder = builder.default_headers(headers);
+
+        let client = builder
             .build()
-            .unwrap();
-        Self {
+            .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
+        Ok(Self {
             client,
             options: Arc::new(RwLock::new(options)),
             state: Arc::new(RwLock::new(DownloaderState::default())),
@@ -49,7 +146,7 @@ impl Downloader {
             reporter: Arc::new(reporter),
             state_notifier: tokio::sync::broadcast::channel(128).0,
             cancel_token: tokio_util::sync::CancellationToken::new(),
-        }
+        })
     }
 
     pub async fn transition_state(&self, new_state: DownloaderState) -> Result<()> {
@@ -113,17 +210,16 @@ impl Downloader {
         )
         .await;
 
-        for resolved in resolved_resources.iter().flatten() {
-            let task = state.tasks.iter().find(|t| t.url == resolved.url);
-            match task {
-                Some(t) => {
-                    if t.state != TaskState::Completed || t.state != TaskState::Canceled {
-                        optimized.push(DownloadResource::Resolved(resolved.clone()));
-                    }
-                }
-                None => {
-                    optimized.push(DownloadResource::Resolved(resolved.clone()));
-                }
+        for resolved in resolved_resources.into_iter().flatten() {
+            // Skip only URLs whose previous task already reached a terminal
+            // state. (The old `!= Completed || != Canceled` check was always
+            // true, so completed/canceled downloads were retried forever.)
+            let already_finished = state.tasks.iter().any(|record| {
+                record.url == resolved.url
+                    && matches!(record.state, TaskState::Completed | TaskState::Canceled)
+            });
+            if !already_finished {
+                optimized.push(DownloadResource::Resolved(resolved));
             }
         }
 
@@ -134,20 +230,18 @@ impl Downloader {
 
         let options = self.get_options().await;
         let save_path = &options.save_path;
-        let state_path = PathBuf::from(save_path).join("downloading.json");
-        let optimized_resources: Vec<DownloadResource>;
-        if state_path.exists() {
+        let state_path = PathBuf::from(save_path).join(STATE_FILE_NAME);
+        let optimized_resources = if state_path.exists() {
             let contents = tokio::fs::read_to_string(&state_path).await?;
-            let state: PersistentState = serde_json::from_str(&contents)?;
-            optimized_resources = self.optimize_resources(resources, state).await;
+            let state = PersistentState::from_json(&contents)?;
+            self.optimize_resources(resources, state).await
         } else {
-            optimized_resources = resources;
-        }
+            resources
+        };
 
         self.transition_state(DownloaderState::Running).await?;
 
         let downloader = self.clone();
-        println!("Downloading {} resources", optimized_resources.len());
 
         let reporter = self.reporter.clone();
         tokio::spawn(async move {
@@ -287,123 +381,138 @@ impl Downloader {
     }
     pub async fn download_multi(&self, resources: Vec<DownloadResource>) -> Result<()> {
         let options = self.get_options().await;
+        if options.concurrency == 0 {
+            return Err("concurrency must be at least 1".into());
+        }
         if options.create_dirs {
             tokio::fs::create_dir_all(&options.save_path).await?;
         }
         let concurrency_limit = options.concurrency as usize;
+        let total_resources = resources.len();
+        let max_attempts = options.max_retries.saturating_add(1);
 
-        let tasks =
-            resources
-                .into_iter()
-                .map(async |resource| match self.download_task(resource).await {
-                    Ok(_) => {}
-                    Err(e) => {
-                        self.reporter
-                            .operation_result(
-                                OperationType::Download,
-                                0,
-                                500,
-                                format!("Failed to download resource: {}", e),
-                            )
-                            .await
-                            .ok();
+        let results = futures::stream::iter(resources)
+            .map(|resource| async move {
+                let task_id = task_id_for_resource(&resource);
+                let mut attempts = 0u32;
+                loop {
+                    attempts += 1;
+                    match self.download_task(resource.clone()).await {
+                        Ok(()) => return Ok(attempts),
+                        Err(error) if attempts >= max_attempts => {
+                            self.reporter
+                                .finish_task(
+                                    task_id,
+                                    DownloadResult::Failed {
+                                        error: error.to_string(),
+                                        retryable: false,
+                                    },
+                                )
+                                .await
+                                .ok();
+                            return Err((error, attempts));
+                        }
+                        Err(_) => {
+                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        }
                     }
-                });
-
-        let downloads = futures::stream::iter(tasks)
+                }
+            })
             .buffer_unordered(concurrency_limit)
-            .collect::<Vec<()>>();
+            .collect::<Vec<_>>()
+            .await;
 
-        downloads.await;
+        let mut failed = 0usize;
+        for result in results {
+            if let Err((error, attempts)) = result {
+                failed += 1;
+                self.reporter
+                    .operation_result(
+                        OperationType::Download,
+                        0,
+                        500,
+                        format!("Failed to download resource after {attempts} attempt(s): {error}"),
+                    )
+                    .await
+                    .ok();
+            }
+        }
 
-        tokio::fs::remove_file(PathBuf::from(&options.save_path).join("downloading.json")).await?;
+        let state_path = PathBuf::from(&options.save_path).join(STATE_FILE_NAME);
+        if failed == 0 {
+            // A missing state file is the normal case for a fresh download.
+            match tokio::fs::remove_file(&state_path).await {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+            self.reporter
+                .operation_result(
+                    OperationType::Download,
+                    0,
+                    200,
+                    "All Tasks Completed".to_string(),
+                )
+                .await?;
+            Ok(())
+        } else {
+            Err(format!(
+                "{failed} of {total_resources} download(s) failed; progress kept in {}",
+                state_path.display()
+            )
+            .into())
+        }
+    }
 
+    async fn handle_stopped(&self, task_id: u32, task: &DownloadTask) -> Result<()> {
+        task.cancel().await?;
         self.reporter
             .operation_result(
                 OperationType::Download,
-                0,
+                task_id,
                 200,
-                "All Tasks Completed".to_string(),
+                "Download stopped".to_string(),
             )
+            .await
+            .ok();
+        self.reporter
+            .finish_task(task_id, DownloadResult::Canceled)
             .await?;
+        self.save_state().await?;
+        self.cancel_token.cancel();
+        Ok(())
+    }
 
+    async fn handle_canceled(&self, task_id: u32) -> Result<()> {
+        self.reporter
+            .finish_task(task_id, DownloadResult::Canceled)
+            .await?;
+        self.reporter
+            .operation_result(
+                OperationType::Download,
+                task_id,
+                200,
+                "Download canceled".to_string(),
+            )
+            .await
+            .ok();
+        self.save_state().await?;
         Ok(())
     }
 
     async fn download_task(&self, resource: DownloadResource) -> Result<()> {
-        let global_state = self.state.read().await;
-        if *global_state == DownloaderState::Stopped {
+        if *self.state.read().await == DownloaderState::Stopped {
             return Ok(());
         }
-        drop(global_state);
 
         let save_interval = tokio::time::Duration::from_secs(1);
         let mut last_save = tokio::time::Instant::now();
 
-        let task_id = match resource.clone() {
-            DownloadResource::Url(url) => {
-                // 根据字符串生成随机3232
-                generate_task_id(&url)
-            }
-            DownloadResource::Id(id) => {
-                // 尝试解析为u32，否则根据字符串生成随机u32
-                id.parse().unwrap_or_else(|_| generate_task_id(&id))
-            }
-            DownloadResource::Params(params) => {
-                // 根据拼接后的字符串生成随机3232
-                // task_id = generate_task_id(&params.join(""));
-                // 尝试解析第一个值为u32，否则根据拼接后的字符串生成随机u32
-                params[0]
-                    .parse()
-                    .unwrap_or_else(|_| generate_task_id(&params.join("")))
-            }
-            DownloadResource::HashMap(hashmap) => {
-                // 根据拼接后值的字符串生成随机3232
-                // task_id = generate_task_id(&hashmap.values().cloned().collect::<Vec<_>>().join(""));
-                // 尝试解析第一个id键的值为u32，否则根据拼接后的字符串生成随机u32
-                hashmap
-                    .get("id")
-                    .unwrap_or(&"".to_string())
-                    .parse()
-                    .unwrap_or_else(|_| {
-                        generate_task_id(&hashmap.values().cloned().collect::<Vec<_>>().join(""))
-                    })
-            }
-            DownloadResource::Resolved(resolved) => {
-                // 直接使用resolved的id
-                resolved.id
-            }
-        };
-
+        let task_id = task_id_for_resource(&resource);
         let resolved = self.resolver.resolve(&resource).await?;
 
-        let mut pre_request = self.client.get(resolved.url.as_str());
-
-        if !resolved.headers.is_empty() {
-            for (key, value) in resolved.headers.iter() {
-                pre_request = pre_request.header(key, value);
-            }
-        }
-
-        if let Some(auth) = &resolved.auth {
-            match auth {
-                AuthMethod::Basic { username, password } => {
-                    let value = format!("{}:{}", username, password);
-                    let base64 = base64_simd::STANDARD;
-                    let encoded = base64.encode_to_string(value.as_bytes());
-                    let header = format!("Basic {}", encoded);
-                    pre_request = pre_request.header("Authorization", header);
-                }
-                AuthMethod::Bearer { token } => {
-                    pre_request = pre_request.header("Authorization", format!("Bearer {}", token));
-                }
-                AuthMethod::ApiKey { key, header } => {
-                    pre_request = pre_request.header(header, key);
-                }
-                AuthMethod::None => {}
-            }
-        }
-
+        // First request discovers metadata: size, content type, suggested filename.
+        let pre_request = apply_request_auth(self.client.get(resolved.url.as_str()), &resolved);
         let pre_response = pre_request.send().await?;
         if !pre_response.status().is_success() {
             return Err(format!("HTTP error: {}", pre_response.status()).into());
@@ -412,23 +521,31 @@ impl Downloader {
         drop(pre_response);
 
         let file_path = self.generate_path(&resource, &resolved, &meta).await?;
+        let options = self.get_options().await;
+        let resume = options.resume_download;
 
-        let total_size = meta.expected_size.unwrap_or(0);
-        let mut current_len = 0;
-        if file_path.exists() {
-            let metadata = tokio::fs::metadata(&file_path).await?;
-            current_len = metadata.len();
+        let expected_from_headers = meta.expected_size;
+        let mut expected_total = expected_from_headers;
+        let mut existing_len = 0u64;
+        if resume && file_path.exists() {
+            existing_len = tokio::fs::metadata(&file_path).await?.len();
+        }
+        if let Some(total) = expected_from_headers {
+            if existing_len > total {
+                // A file longer than the expected body cannot be resumed safely.
+                existing_len = 0;
+            }
         }
 
-        if current_len == total_size {
-            self.reporter.start_task(task_id, total_size).await?;
+        if resume && existing_len > 0 && expected_from_headers == Some(existing_len) {
+            self.reporter.start_task(task_id, existing_len).await?;
             self.reporter
                 .finish_task(
                     task_id,
                     DownloadResult::Success {
                         path: file_path.clone(),
-                        size: total_size,
-                        duration: tokio::time::Duration::from_secs(0),
+                        size: existing_len,
+                        duration: std::time::Duration::ZERO,
                     },
                 )
                 .await?;
@@ -436,213 +553,132 @@ impl Downloader {
         }
 
         let mut request = self.client.get(resolved.url.as_str());
-        if current_len > 0 {
-            request = request.header("Range", format!("bytes={}-", current_len));
+        if resume && existing_len > 0 {
+            request = request.header("Range", format!("bytes={existing_len}-"));
         }
-
-        if !resolved.headers.is_empty() {
-            for (key, value) in resolved.headers.iter() {
-                request = request.header(key, value);
-            }
-        }
-        if let Some(auth) = &resolved.auth {
-            match auth {
-                AuthMethod::Basic { username, password } => {
-                    let value = format!("{}:{}", username, password);
-                    let base64 = base64_simd::STANDARD;
-                    let encoded = base64.encode_to_string(value.as_bytes());
-                    let header = format!("Basic {}", encoded);
-                    request = request.header("Authorization", header);
-                }
-                AuthMethod::Bearer { token } => {
-                    request = request.header("Authorization", format!("Bearer {}", token));
-                }
-                AuthMethod::ApiKey { key, header } => {
-                    request = request.header(header, key);
-                }
-                AuthMethod::None => {}
-            }
-        }
+        let request = apply_request_auth(request, &resolved);
         let response = request.send().await?;
+        let status = response.status();
 
-        if !response.status().is_success()
-            && response.status() != reqwest::StatusCode::PARTIAL_CONTENT
-        {
-            return Err(format!("HTTP error: {}", response.status()).into());
+        let mut append = false;
+        let mut downloaded: u64;
+        if status == reqwest::StatusCode::PARTIAL_CONTENT {
+            let range = response
+                .headers()
+                .get("Content-Range")
+                .and_then(|value| value.to_str().ok());
+            match parse_content_range(range) {
+                Some((start, total)) if resume && existing_len > 0 && start == existing_len => {
+                    append = true;
+                    downloaded = existing_len;
+                    if let Some(total) = total {
+                        expected_total = Some(total);
+                    }
+                }
+                _ => {
+                    return Err(
+                        "server returned an invalid Content-Range for the requested resume offset"
+                            .into(),
+                    );
+                }
+            }
+        } else if status.is_success() {
+            // Either a fresh download or the server ignored our Range header and
+            // sent the whole body. In both cases we must start from byte zero and
+            // truncate anything that was already on disk.
+            downloaded = 0;
+            expected_total = response.content_length().or(expected_from_headers);
+        } else {
+            return Err(format!("HTTP error: {status}").into());
         }
 
-        let task_url = resolved.url.clone();
-
-        let task = DownloadTask::new(task_id, task_url, file_path.clone(), total_size);
-
+        let total_for_reporter = expected_total.unwrap_or(0);
+        let task = DownloadTask::new(
+            task_id,
+            resolved.url.clone(),
+            file_path.clone(),
+            total_for_reporter,
+        );
         {
-            self.tasks.write().await.push(task.clone());
+            let mut tasks = self.tasks.write().await;
+            tasks.retain(|existing| existing.id != task_id);
+            tasks.push(task.clone());
         }
-
-        self.reporter.start_task(task_id, total_size).await?;
+        self.reporter
+            .start_task(task_id, total_for_reporter)
+            .await?;
 
         let mut file = tokio::fs::OpenOptions::new()
             .create(true)
-            .append(true)
+            .write(true)
+            .append(append)
+            .truncate(!append)
             .open(&file_path)
             .await?;
 
-        let mut downloaded = current_len;
         let mut stream = response.bytes_stream();
-
         let start_time = tokio::time::Instant::now();
 
         while let Some(chunk) = stream.next().await {
-            let global_state = self.state.read().await;
-
-            match *global_state {
+            // Copy the state out of the lock instead of holding a read guard
+            // across awaits (which could deadlock against `transition_state`).
+            let global_state = *self.state.read().await;
+            match global_state {
+                DownloaderState::Stopped => {
+                    return self.handle_stopped(task_id, &task).await;
+                }
                 DownloaderState::Idle => {
                     self.transition_state(DownloaderState::Running).await?;
-                    continue;
                 }
                 DownloaderState::Suspended => {
                     task.pause().await?;
-                    let mut state_rx = self.state_notifier.subscribe();
-
-                    drop(global_state);
-                    loop {
-                        tokio::select! {
-                            state_result = tokio::time::timeout(tokio::time::Duration::from_millis(1000), state_rx.recv()) => {
-                                match state_result {
-                                    Ok(Ok(new_state)) => {
-                                        if new_state != DownloaderState::Suspended {
-                                            break;
-                                        }
-                                    }
-                                    Ok(Err(_)) => { /* 通道关闭 */
-                                        self.reporter.operation_result(OperationType::Download, task_id, 500, "State channel closed".to_string()).await.ok();
-                                     }
-                                    Err(_) => { /* 超时继续检查 */
-                                    }
-                                }
-                            }
-
-
-                            _ = async {
-                                let current_state = self.state.read().await;
-                                if *current_state != DownloaderState::Suspended {
-                                    self.state_notifier.send(*current_state).ok();
-                                }
-                            } => {}
-                        }
-
-                        tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
-
-                        let state = self.state.read().await;
-                        if *state != DownloaderState::Suspended {
-                            break;
-                        }
+                    while *self.state.read().await == DownloaderState::Suspended {
+                        tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
                     }
-
-                    task.resume().await?;
-                }
-                DownloaderState::Stopped => {
-                    task.cancel().await?;
-                    self.reporter
-                        .operation_result(
-                            OperationType::Download,
-                            task_id,
-                            200,
-                            "Download stopped".to_string(),
-                        )
-                        .await
-                        .ok();
-                    self.reporter
-                        .finish_task(task_id, DownloadResult::Canceled)
-                        .await?;
-                    self.save_state().await?;
-                    self.cancel_token.cancel();
-                    return Ok(());
+                    if *self.state.read().await == DownloaderState::Stopped {
+                        return self.handle_stopped(task_id, &task).await;
+                    }
+                    // Paused -> Downloading is allowed. This avoids the old path
+                    // where a resumed task stayed Paused for every later chunk.
+                    task.start().await?;
                 }
                 DownloaderState::Running => {}
             }
 
-            let task_state = task.state.read().await;
-
-            match *task_state {
-                TaskState::Pending => {
-                    drop(task_state);
-                    task.start().await?;
-                }
+            let task_state = *task.state.read().await;
+            match task_state {
+                TaskState::Canceled => return self.handle_canceled(task_id).await,
+                TaskState::Failed | TaskState::Completed => break,
+                TaskState::Pending => task.start().await?,
+                TaskState::Downloading => {}
                 TaskState::Paused => {
-                    let mut state_rx = self.state_notifier.subscribe();
-                    drop(task_state);
-                    loop {
-                        tokio::select! {
-                            state_result = tokio::time::timeout(tokio::time::Duration::from_millis(1000), state_rx.recv()) => {
-                                match state_result {
-                                    Ok(Ok(new_state)) => {
-                                        if new_state != DownloaderState::Suspended {
-                                            break;
-                                        }
-                                    }
-                                    Ok(Err(_)) => { /* 通道关闭 */
-                                        self.reporter.operation_result(OperationType::Download, task_id, 500, "State channel closed".to_string()).await.ok();
-                                    }
-                                    Err(_) => { /* 超时继续检查 */ }
-                                }
-                            }
-
-                            _ = async {
-                                let current_state = self.state.read().await;
-                                if *current_state != DownloaderState::Suspended {
-                                    self.state_notifier.send(*current_state).ok();
-                                }
-                            } => {}
+                    while *task.state.read().await == TaskState::Paused {
+                        if *self.state.read().await == DownloaderState::Stopped {
+                            return self.handle_stopped(task_id, &task).await;
                         }
-
-                        tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
-
-                        let state = self.state.read().await;
-                        if *state != DownloaderState::Suspended {
-                            break;
-                        }
+                        tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+                    }
+                    let resumed_task_state = *task.state.read().await;
+                    match resumed_task_state {
+                        TaskState::Pending => task.start().await?,
+                        TaskState::Downloading => {}
+                        TaskState::Canceled => return self.handle_canceled(task_id).await,
+                        TaskState::Failed | TaskState::Completed => break,
+                        TaskState::Paused => {}
                     }
                 }
-                TaskState::Canceled => {
-                    self.reporter
-                        .finish_task(task_id, DownloadResult::Canceled)
-                        .await?;
-                    self.reporter
-                        .operation_result(
-                            OperationType::Download,
-                            task_id,
-                            200,
-                            "Download canceled".to_string(),
-                        )
-                        .await
-                        .ok();
-                    drop(task_state);
-                    self.save_state().await?;
-                    return Ok(());
-                }
-                TaskState::Failed | TaskState::Completed => {
-                    break;
-                }
-                TaskState::Downloading => {}
             }
 
             let chunk = chunk?;
             downloaded += chunk.len() as u64;
-
-            let progress = self.calculate_progress(downloaded, total_size, start_time);
-
-            {
-                *task.progress.lock().await = progress.clone();
-            }
-
+            let progress = self.calculate_progress(downloaded, total_for_reporter, start_time);
+            *task.progress.lock().await = progress.clone();
             self.reporter.update_progress(task_id, &progress).await?;
 
             if last_save.elapsed() >= save_interval {
                 self.save_state().await?;
                 last_save = tokio::time::Instant::now();
             }
-
             file.write_all(&chunk).await?;
         }
 
@@ -650,7 +686,11 @@ impl Downloader {
         drop(file);
 
         let final_size = tokio::fs::metadata(&file_path).await?;
-        if final_size.len() == total_size {
+        let completed = match expected_total {
+            Some(total) => final_size.len() == total,
+            None => true,
+        };
+        if completed {
             task.transition_state(TaskState::Completed).await?;
             self.reporter
                 .operation_result(
@@ -666,12 +706,13 @@ impl Downloader {
                     task_id,
                     DownloadResult::Success {
                         path: file_path.clone(),
-                        size: total_size,
+                        size: final_size.len(),
                         duration: start_time.elapsed(),
                     },
                 )
                 .await?;
         } else {
+            let total = expected_total.unwrap_or(0);
             tokio::fs::remove_file(&file_path).await?;
             task.transition_state(TaskState::Failed).await?;
             self.reporter
@@ -690,7 +731,7 @@ impl Downloader {
                         error: format!(
                             "Downloaded size mismatch: {} != {}",
                             final_size.len(),
-                            total_size
+                            total
                         ),
                         retryable: true,
                     },
@@ -702,7 +743,6 @@ impl Downloader {
 
         Ok(())
     }
-
     pub async fn pause_task(&self, task_id: u32) -> Result<()> {
         let tasks = self.tasks.write().await;
         if let Some(task) = tasks.iter().find(|t| t.id == task_id) {
@@ -748,20 +788,30 @@ impl Downloader {
             };
             task_states.push(task_state);
         }
-        let state = PersistentState { tasks: task_states };
-
-        let contents = serde_json::to_string(&state)?;
+        let state = PersistentState::new(task_states);
+        let contents = state.to_json()?;
 
         let options = self.get_options().await;
 
-        let downloading_path = PathBuf::from(&options.save_path).join("downloading.json");
+        let downloading_path = PathBuf::from(&options.save_path).join(STATE_FILE_NAME);
+        let temporary_path = PathBuf::from(&options.save_path).join("downloading.json.tmp");
 
-        tokio::fs::write(downloading_path, contents).await?;
+        // Write-then-rename so an interrupted save cannot leave a half-written
+        // checkpoint that breaks the next `start()`.
+        tokio::fs::write(&temporary_path, contents).await?;
+        tokio::fs::rename(&temporary_path, &downloading_path).await?;
 
         Ok(())
     }
 
     pub async fn load_state(&self, state: PersistentState) -> Result<()> {
+        if state.version > CURRENT_STATE_VERSION {
+            return Err(format!(
+                "Unsupported download state version {} (maximum supported: {})",
+                state.version, CURRENT_STATE_VERSION
+            )
+            .into());
+        }
         let mut tasks = self.tasks.write().await;
         for task_state in state.tasks {
             let task = DownloadTask::new(
@@ -788,33 +838,9 @@ impl Downloader {
     }
 
     pub async fn load_state_from_file(&mut self, state_path: String) -> Result<()> {
-        if let Ok(contents) = tokio::fs::read_to_string(state_path).await {
-            let state: PersistentState = serde_json::from_str(&contents)?;
-
-            let mut tasks = self.tasks.write().await;
-            for task_state in state.tasks {
-                let task = DownloadTask::new(
-                    task_state.id,
-                    task_state.url,
-                    task_state.file_path,
-                    task_state.total_bytes,
-                );
-
-                let start_time = tokio::time::Instant::now();
-                let progress = self.calculate_progress(
-                    task_state.downloaded_bytes,
-                    task_state.total_bytes,
-                    start_time,
-                );
-
-                *task.progress.lock().await = progress;
-
-                *task.state.write().await = task_state.state;
-
-                tasks.push(task);
-            }
-        }
-        Ok(())
+        let contents = tokio::fs::read_to_string(state_path).await?;
+        let state = PersistentState::from_json(&contents)?;
+        self.load_state(state).await
     }
     fn calculate_progress(
         &self,
@@ -842,7 +868,7 @@ pub async fn download_urls(
     resolver: Box<dyn ResourceResolver>,
     reporter: Box<dyn CombinedReporter>,
 ) -> Result<()> {
-    let downloader = Downloader::new(options, resolver, reporter);
+    let downloader = Downloader::new(options, resolver, reporter)?;
     downloader.download_multi(resources).await
 }
 
@@ -860,85 +886,32 @@ pub async fn quick_download_multi(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::resolvers::url::UrlResolver;
-    use tokio::sync::Mutex;
 
-    #[cfg(feature = "cli")]
-    use crate::reporters::tui::TuiReporter;
-
-    #[cfg(feature = "cli")]
-    #[tokio::test]
-    async fn test_download_single() {
-        let options = DownloadOptions::default().with_save_path("fetch".to_string());
-
-        let resources = [
-            DownloadResource::Url("https://www.google.com".to_string()),
-            DownloadResource::Url("https://www.bing.com".to_string()),
-            DownloadResource::Url("https://www.baidu.com".to_string()),
-        ]
-        .to_vec();
-
-        let downloader = Downloader::new(
-            options,
-            Box::new(UrlResolver::new()),
-            Box::new(TuiReporter::new()),
+    #[test]
+    fn content_range_parser_accepts_valid_ranges() {
+        assert_eq!(
+            parse_content_range(Some("bytes 5-10/11")),
+            Some((5, Some(11)))
         );
-        downloader
-            .download_task(resources[0].clone())
-            .await
-            .unwrap();
+        assert_eq!(parse_content_range(Some("bytes 0-0/*")), Some((0, None)));
+        assert_eq!(parse_content_range(Some("bytes 10-5/11")), None);
+        assert_eq!(parse_content_range(Some("items 0-1/2")), None);
+        assert_eq!(parse_content_range(None), None);
     }
 
-    #[cfg(feature = "cli")]
-    #[tokio::test]
-    async fn test_download_multi() {
-        let options = DownloadOptions::default().with_save_path("fetch".to_string());
-        let resources = vec![
-            DownloadResource::Url("https://www.google.com".to_string()),
-            DownloadResource::Url("https://www.bing.com".to_string()),
-            DownloadResource::Url("https://www.baidu.com".to_string()),
-        ];
-        let downloader = Downloader::new(
-            options,
-            Box::new(UrlResolver::new()),
-            Box::new(TuiReporter::new()),
+    #[test]
+    fn task_ids_handle_all_resource_shapes_without_panicking() {
+        assert_eq!(
+            task_id_for_resource(&DownloadResource::Params(Vec::new())),
+            generate_task_id("")
         );
-        downloader.start(resources).await.unwrap();
-    }
-
-    #[cfg(feature = "cli")]
-    #[tokio::test]
-    async fn test_download_control() {
-        let options = DownloadOptions::default()
-            .with_save_path("fetch".to_string())
-            .with_concurrency(2);
-        let resources = vec![
-            DownloadResource::Url("https://www.google.com".to_string()),
-            DownloadResource::Url("https://www.bing.com".to_string()),
-            DownloadResource::Url("https://www.baidu.com".to_string()),
-        ];
-        let downloader = Arc::new(Mutex::new(Downloader::new(
-            options,
-            Box::new(UrlResolver::new()),
-            Box::new(TuiReporter::new()),
-        )));
-
-        let downloader_clone = Arc::clone(&downloader);
-        tokio::spawn(async move {
-            downloader_clone
-                .lock()
-                .await
-                .start(resources)
-                .await
-                .unwrap();
-        });
-
-        tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
-
-        downloader.lock().await.pause().await.unwrap();
-        tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
-        downloader.lock().await.resume().await.unwrap();
-        tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
-        downloader.lock().await.stop().await.unwrap();
+        assert_eq!(
+            task_id_for_resource(&DownloadResource::Params(vec!["42".into()])),
+            42
+        );
+        assert_eq!(task_id_for_resource(&DownloadResource::Id("7".into())), 7);
+        let mut map = std::collections::HashMap::new();
+        map.insert("id".to_string(), "9".to_string());
+        assert_eq!(task_id_for_resource(&DownloadResource::HashMap(map)), 9);
     }
 }

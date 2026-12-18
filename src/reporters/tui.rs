@@ -42,7 +42,7 @@ impl TuiReporter {
             bars.retain(|_, bar| !bar.is_finished());
         }
 
-        bars.entry(task_id).or_insert_with(|| {
+        let bar = bars.entry(task_id).or_insert_with(|| {
             let bar = ProgressBar::new(total);
             // 关键修改：将进度条添加到 MultiProgress 系统
             let bar = self.mp.add(bar); // 这行是核心修改
@@ -55,8 +55,7 @@ impl TuiReporter {
             );
             bar
         });
-
-        bars.get(&task_id).unwrap_or(&ProgressBar::hidden()).clone()
+        bar.clone()
     }
 }
 

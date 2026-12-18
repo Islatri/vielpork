@@ -44,7 +44,7 @@ pub struct DownloadOptions {
     pub headers: Vec<(String, String)>,
     /// 用户代理
     pub user_agent: Option<String>,
-    /// 请求超时（秒）
+    /// 连接超时与读取空闲超时（秒；0 表示禁用）
     pub timeout: u64,
     /// 最大重定向次数
     pub max_redirects: u32,
@@ -54,27 +54,27 @@ pub struct DownloadOptions {
     // 并发控制
     /// 最大并发连接数
     pub concurrency: u32,
-    /// 分块下载大小（None表示自动检测）
+    /// 预留：分块下载大小（尚未实现）
     pub chunk_size: Option<u64>,
-    /// 是否启用范围请求
+    /// 预留：是否启用范围请求（尚未实现；续传由 `resume_download` 控制）
     pub enable_range: bool,
 
     // 流量控制
-    /// 全局速率限制（字节/秒）
+    /// 预留：全局速率限制（字节/秒，尚未实现）
     pub rate_limit: Option<u64>,
-    /// 每个连接的速率限制（字节/秒）
+    /// 预留：每个连接的速率限制（字节/秒，尚未实现）
     pub per_connection_rate_limit: Option<u64>,
 
     // 高级功能
-    /// 最大重试次数
+    /// 失败后重试整个下载流程的最大次数
     pub max_retries: u32,
     /// 代理设置（支持http/https/socks5）
     pub proxy: Option<String>,
     /// 是否启用断点续传
     pub resume_download: bool,
-    /// 下载缓冲区大小（字节）
+    /// 预留：下载缓冲区大小（字节，尚未实现）
     pub buffer_size: usize,
-    /// 进度更新频率（毫秒）
+    /// 预留：进度更新频率（毫秒，尚未实现）
     pub progress_interval: u64,
 }
 
@@ -226,8 +226,9 @@ pub struct PathPolicy {
     /// 命名策略：auto | custom
     pub naming: String,
 
-    /// 自定义命名模板（使用类似 mustache 的语法）
-    /// 可用变量：{url}, {domain}, {ext}, {filename}, {date}, {time}, {size}
+    /// 自定义命名模板（Handlebars 语法，例如 `{{date}}/{{filename}}`）
+    /// 可用变量：`{{url}}`、`{{domain}}`、`{{filename}}`、`{{ext}}`、
+    /// `{{size}}`、`{{content_type}}`、`{{date}}`、`{{time}}`、`{{resource_id}}`
     pub template: Option<String>,
 
     /// 目录组织结构：flat | by_type | by_domain | custom
