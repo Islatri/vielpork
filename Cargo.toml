@@ -51,7 +51,7 @@ base64-simd = "0.8.0"
 
 percent-encoding = "2.3.2"
 clap = { version = "4.6.0", features = ["derive"], optional = true }
-toml = "0.8.18"
+toml = "1.2.3"
 encoding_rs = "0.8.35"
 regex = "1.12.3"
 # Locked pest 2.8.x: pest 2.9 pulls stacker/ar_archive_writer, which does not
