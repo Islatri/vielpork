@@ -104,8 +104,8 @@ the maintenance changes below; they are `Unreleased` until a maintainer tags one
 - `chrono 0.4.x` is reported as unmaintained by RustSec advisory
   `RUSTSEC-2026-0543`; there is no fixed release in the 0.4 line. Replacing
   `chrono::DateTime<Utc>` in the public API is a follow-up breaking change.
-- The GitHub Actions workflow was added locally and has not run on GitHub in
-  this maintenance pass.
+- The GitHub Actions workflow has run on GitHub (PR checks and the final master
+  run succeeded with zero annotations); see the maintenance record.
 
 ## [0.1.3] - 2026-04-08
 
