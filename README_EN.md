@@ -1,89 +1,32 @@
-<!-- markdownlint-disable MD033 MD041 MD045 -->
-<p align="center" dir="auto">
-    <img style="height:240px;width:280px"  src="https://s2.loli.net/2025/03/09/ho9EQVWa8zYxP2J.jpg" alt="Logo逃走啦~"/>
-</p>
-
-<p align="center">
-  <h1 align="center">Vielpork 🚀</h1>
-  <p align="center">A high-performance multi-threaded HTTP downloader with extensible reporting and resolution strategies.</p>
-</p>
-
-<p align="center">
-  <a href="https://www.rust-lang.org/" target="_blank"><img src="https://img.shields.io/badge/Rust-1.85%2B-blue"/></a>
-  <a href="https://crates.io/crates/vielpork" target="_blank"><img src="https://img.shields.io/crates/v/vielpork"/></a>
-  <a href="https://docs.rs/vielpork" target="_blank"><img src="https://img.shields.io/docsrs/vielpork/0.1.3"/></a>
-  <a href="https://github.com/islatri/vielpork" target="_blank"><img src="https://img.shields.io/badge/License-MIT-green.svg"/></a>
-
-</p>
-
-<p align="center">
-  <hr />
+# Vielpork
 
 [中文版本](README.md) | [English Version](README_EN.md)
 
-**Vielpork** is a Rust-powered HTTP downloader designed for performance and extensibility. It offers:
+Vielpork is a small Rust HTTP file downloader library and CLI. It exposes a
+`Downloader` with pluggable resource resolvers and progress/result reporters.
+It is work in progress: the support matrix below describes what the current
+code actually does, including the parts that are not implemented yet.
 
-- 🚀 Multi-threaded downloading for maximum speed
-- 📊 Flexible reporting system with multiple built-in options
-- 🔧 Customizable resolution strategies for different network scenarios
-- ⏯️ Pause/resume functionality with checkpoint support
+## Support matrix
 
-# Documentation
+| Area | Current status |
+| --- | --- |
+| Library (`lib` feature) | Supported. Compiles without `clap` or `indicatif`. |
+| CLI binary `vielpork-cli` (`cli` feature, enabled by default) | Supported. |
+| Concurrent downloads | Supported across resources. `DownloadOptions::concurrency` bounds how many resources are processed at once. |
+| Chunked / range-parallel download of one file | **Not implemented.** Each resource is streamed sequentially as a single response body. |
+| Resume | Opt-in via `resume_download = true`. Sends `Range: bytes=N-`, appends only when the server returns `206` with a matching `Content-Range`; a `200` reply restarts from byte zero and truncates the old file. |
+| Unknown `Content-Length` | Supported. `total_bytes` is reported as `0` and the final size is the number of bytes actually received. |
+| Retries | `max_retries` retries the whole download of a failed resource (fixed 100 ms delay between attempts). |
+| Request timeouts | `timeout` sets the HTTP client's connect and read-idle timeout in seconds (`0` disables it). |
+| `chunk_size`, `enable_range`, `rate_limit`, `per_connection_rate_limit`, `buffer_size`, `progress_interval` | Fields exist for forward compatibility but are **not implemented**. |
+| WASM bindings / `wasm32` target | Not present in this repository. |
+| Tests | Offline; the integration tests use a local TCP HTTP fixture and do not call external services. |
 
-1. English: [https://hakochest.github.io/vielpork-en/](https://hakochest.github.io/vielpork-en/)
-2. 中文: [https://hakochest.github.io/vielpork-cn/](https://hakochest.github.io/vielpork-cn/)
-
-```mermaid
-stateDiagram-v2
-    [*] --> GlobalInit
-    GlobalInit --> GlobalRunning: start_all()
-    GlobalRunning --> GlobalSuspended: pause_all()
-    GlobalSuspended --> GlobalRunning: resume_all()
-    GlobalRunning --> GlobalStopped: cancel_all()
-    GlobalStopped --> [*]
-    
-    state TaskStates {
-        [*] --> TaskPending
-        TaskPending --> TaskDownloading: start_task()
-        TaskDownloading --> TaskPaused: pause_task()
-        TaskPaused --> TaskDownloading: resume_task()
-        TaskDownloading --> TaskCanceled: cancel_task()
-        TaskDownloading --> TaskCompleted: finish()
-        TaskPaused --> TaskCanceled: cancel_task()
-        TaskCanceled --> [*]
-        TaskCompleted --> [*]
-    }
-    
-    GlobalSuspended --> TaskPaused : propagate
-    GlobalStopped --> TaskCanceled : propagate
-```
-
-# Related Projects
-
-- [osynic_downloader](https://github.com/osynicite/osynic_downloader): A osu beatmapsets downloader lib & TUI application based on vielpork.
-
-![osynic_downloader.gif](https://s2.loli.net/2025/03/10/hasqOmgctyG4TWd.gif)
-
-## Features
-
-### Core Capabilities
-
-- **Multi-threaded Architecture**: Leverage Rust's async runtime for concurrent chunk downloads
-- **Extensible Reporting**:
-  - Built-in reporters: TUI progress bar, CLI broadcast to mpsc channel
-  - Custom reporter implementation via Reporter trait
-- **Smart Resolution**:
-  - Custom resolution logic through Resolver trait
-- **Recovery & Resilience**:
-  - Resume interrupted downloads
-- **Progress Tracking**:
-  - Real-time speed calculations
-  - ETA estimation
-  - Detailed transfer statistics
+Each resource currently makes a metadata probe `GET` (its response body is
+dropped) and then a second `GET` for the actual body. `HEAD` is not used.
 
 ## Installation
-
-Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
@@ -92,104 +35,129 @@ vielpork = "0.1.3"
 
 ## Quick Start
 
-```rust
-use vielpork::downloader::Downloader;
-use vielpork::reporters::tui::TuiReporter;
-use vielpork::resolvers::url::UrlResolver;
-use vielpork::base::structs::DownloadOptions;
+```rust,no_run
 use vielpork::base::enums::DownloadResource;
+use vielpork::base::structs::DownloadOptions;
+use vielpork::downloader::Downloader;
 use vielpork::error::Result;
-
-use std::sync::Arc;
-use tokio::sync::Mutex;
+use vielpork::reporters::boardcast_mpsc::ReporterBoardcastMpsc;
+use vielpork::resolvers::url::UrlResolver;
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let options: DownloadOptions = DownloadOptions::default()
-        .with_save_path("fetch".to_string())
-        .with_concurrency(3);
+    let options = DownloadOptions::default()
+        .with_save_path("fetch")
+        .with_concurrency(2);
 
-    let downloader = Downloader::new(options, Box::new(UrlResolver::new()), Box::new(TuiReporter::new()));
+    let reporter = ReporterBoardcastMpsc::new(128);
+    let downloader = Downloader::new(
+        options,
+        Box::new(UrlResolver::new()),
+        Box::new(reporter),
+    )?;
 
-    let resources = vec![
-        DownloadResource::Url("https://example.com".to_string()),
-        DownloadResource::Url("https://example.com".to_string()),
-        DownloadResource::Url("https://example.com".to_string()),
-        DownloadResource::Url("https://example.com".to_string()),
-        DownloadResource::Url("https://example.com".to_string()),
-        DownloadResource::Url("https://example.com".to_string()),
-        DownloadResource::Url("https://example.com".to_string()),
-        DownloadResource::Url("https://example.com".to_string()),
-        DownloadResource::Url("https://example.com".to_string()),
-    ];
-
-    downloader.start(resources).await?;
-
-    loop {
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-        // Because of the async nature of the downloader, we need to keep the main thread alive
-    }
+    downloader
+        .download_multi(vec![
+            DownloadResource::Url("https://example.com/".to_string()),
+            DownloadResource::Url("https://example.org/".to_string()),
+        ])
+        .await?;
 
     Ok(())
 }
 ```
 
-## Built-in Options
+`Downloader::new` returns `Result<Self>` because invalid proxy, header or TLS
+configuration is reported as an error instead of panicking. `start()` spawns
+the download work in the background and returns immediately;
+`download_multi()` (used above) awaits completion. `download_urls()` and
+`quick_download_multi()` are convenience wrappers around `download_multi()`.
 
-### Reporters
+## What `DownloadOptions` controls
 
-- **TuiReporter**: A terminal-based progress bar based on the `indicatif` library
-- **ReporterBoardcastMpsc**: A reporter that broadcasts progress updates to multiple channels and finalizes them with a single channel ( Usage Example: In Tonic gRPC server streaming, the rx type can only be mpsc, so we need to broadcast the progress to a mpsc channel, then send it to the client through the server)
+The following fields are wired into the HTTP client or download loop:
 
-### Resolvers
+- `save_path`, `create_dirs`
+- `path_policy` (`naming`: `auto` / `custom`; `organization`: `flat` /
+  `by_type` / `by_domain` / `custom`; `conflict`: `overwrite` / `rename` /
+  `error`)
+- `headers`, `user_agent`, `timeout`, `max_redirects`, `tls_verify`, `proxy`
+- `concurrency`, `max_retries`, `resume_download`
 
-- **UrlResolver**: A resolver that downloads resources from a URL, just a simple wrapper around reqwest
+The remaining fields are reserved: see the support matrix above.
 
-## Custom Components
+## Filenames and templates
 
-You can see all traits at `vielpork::base::traits` and implement your own components.
+For `naming = "auto"`, the filename is chosen from the response
+`Content-Disposition` filename when present, otherwise from the last URL path
+segment (percent-decoded), otherwise from a random UUID. Every candidate is
+reduced to a single safe path component before use; separators and characters
+that are invalid on Windows are replaced or stripped.
 
-### Custom Reporter
+For `naming = "custom"`, `path_policy.template` is a Handlebars template.
+Available values are `{{url}}`, `{{domain}}`, `{{filename}}`, `{{ext}}`,
+`{{size}}`, `{{content_type}}`, `{{date}}`, `{{time}}`, and `{{resource_id}}`
+(for `DownloadResource::Id`). Built-in helpers include `date_format`,
+`file_extension`, `format_size`, `url_decode`, `uppercase`, `lowercase`, and
+`filename_stem`. `PathPolicy::max_length` limits the filename length in
+characters.
 
-- Here are 2 traits that you need to implement with async_trait:
-  - `ProgressReporter`: A trait that allows the reporter to handle progress updates
-  - `ResultReporter`: A trait that allows the reporter to handle the results of operations or tasks
+`organization = "custom"` renders `path_policy.dir_template`; parent-directory
+components are rejected.
 
-### Custom Resolver
+## Reporters and resolvers
 
-- Here is only 1 trait that you need to implement with async_trait:
-  - `ResourceResolver`: A trait that allows the resolver to download resources from a specific source
+- `reporters::boardcast_mpsc::ReporterBoardcastMpsc`: broadcasts `ProgressEvent`
+  values to any number of subscribers. It is available in both feature sets.
+- `reporters::tui::TuiReporter`: `indicatif` progress bars, available with the
+  `cli` feature.
 
-## 🤝 Contributing
+Implement `ProgressReporter`, `ResultReporter`, and `ResourceResolver` from
+`vielpork::base::traits` for custom behaviour. The built-in `UrlResolver`
+supports `DownloadResource::Url` and `DownloadResource::Resolved`.
 
-This library was written in about a morning, so there are definitely many areas that need improvement. At present, it only meets the requirements of my own project and cannot guarantee that it will fully meet everyone's requirements.
+## Persistent state and resume
 
-And I am a Rust beginner, so there may be many non-standard places in the code. Because of the limited time for learning and programming, I apologize for any inconvenience caused ( >﹏<。).
+`start()` reads `downloading.json` from `save_path` when it exists and skips
+URLs whose recorded state is `Completed` or `Canceled`. Checkpoints are written
+to `downloading.json` (format version `1`; files without a `version` field are
+accepted as legacy version `0`, newer versions are rejected). Checkpoints are
+written atomically (temporary file plus rename) and removed after a fully
+successful `download_multi()` run. When any resource fails after its retries,
+the checkpoint file is kept and `download_multi()` returns an error.
 
-So, if there are any problems with the code, or if you have any suggestions, please feel free to submit a PR or Issue, and I will handle it as soon as possible~
+Pause/resume (`Downloader::pause`, `resume`, and the per-task `pause_task`,
+`resume_task`, `cancel_task`) is checked between streamed chunks.
 
-If you want to contribute code, please follow these rules:
+## CLI
 
-- Follow the official Rust coding style
-- Include test cases for new features
-- Run `cargo fmt` and `cargo clippy` before submitting
+```text
+vielpork-cli <URL> [OPTIONS]
+vielpork-cli download <URL> [OPTIONS]
+vielpork-cli config show|get <KEY>|set <KEY> <VALUE>|reset
+```
 
-## 📜 License
+A URL without a scheme gets `https://` prepended. Options override the config
+file `vielpork/config.toml` (location from `dirs::config_dir()`), whose keys are
+`download_dir`, `concurrency`, `timeout`, `max_retries`, and `user_agent`.
+The CLI `--timeout` (default 30 seconds) bounds the whole download operation;
+it is separate from the library's per-request timeout. The process exits with a
+non-zero status when a download fails or times out.
 
-This project is open-source under the [MIT License](LICENSE). Please respect the original author's copyright.
+## Development
 
-## Afterword (or the prologue)
+```bash
+cargo fmt --all -- --check
+cargo clippy --all-targets --all-features --locked -- -D warnings
+cargo test --all-features --locked
+cargo check --no-default-features --features lib --locked
+```
 
-I found the word "viel" and then thought about "rufen", "ekstase", "reichen".
+The declared minimum supported Rust version is `1.85.0` and is checked by CI.
+CI runs format, Clippy with `-D warnings`, tests, the library-only feature set,
+and the MSRV job on pushes and pull requests. There is no release automation
+in this repository.
 
-But when I was still hesitating, a good friend came to my dorm and brought me a cup of smoked pork shreds.
+## License
 
-So I named it "vielpork", which means a lot of pork shreds.
-
-But in terms of functionality, this downloader is mainly about multi-reporting channel downloads, so it's also a lot of reporting.
-
-"report" is very close to "vielpork", which is also good.
-
-For me, who has been eating free porridge for a week, this name is already very good.
-
-Oh, by the way, spicy boiled pork slices can also be called VielPork. I love it.
+MIT. See [LICENSE](LICENSE).

@@ -1,18 +1,20 @@
 # Security Policy
 
-## Supported Versions
+## Supported versions
 
-Use this section to tell people about which versions of your project are
-currently being supported with security updates.
+Security fixes target the latest `0.1.x` release line (currently `0.1.3`).
 
-| Version | Supported                              |
-| ------- | -------------------------------------- |
-| ^0.1.3   | :white_check_mark:CliBoardcastMpsc,Tui |
+## Reporting a vulnerability
 
-## Reporting a Vulnerability
+Please report vulnerabilities privately through the repository's GitHub
+security advisories page (`Security` → `Report a vulnerability`) rather than a
+public issue. Include the affected version, a minimal reproduction and the
+impact. You can expect an acknowledgement and a status update in the advisory
+thread; please allow time for a fix before public disclosure.
 
-Use this section to tell people how to report a vulnerability.
+Useful areas to report include path traversal through filenames or custom
+templates, TLS verification being bypassed unexpectedly, unsafe checkpoint
+parsing, credential leakage in logs/errors, and panic or resource-exhaustion
+bugs reachable from server-controlled responses.
 
-Tell them where to go, how often they can expect to get an update on a
-reported vulnerability, what to expect if the vulnerability is accepted or
-declined, etc.
+This is a small volunteer project, so no formal response-time SLA is promised.
