@@ -1,194 +1,153 @@
-<!-- markdownlint-disable MD033 MD041 MD045 -->
-<p align="center" dir="auto">
-    <img style="height:240px;width:280px"  src="https://s2.loli.net/2025/03/09/ho9EQVWa8zYxP2J.jpg" alt="Logo逃走啦~"/>
-</p>
-
-<p align="center">
-  <h1 align="center">Vielpork 🚀</h1>
-  <p align="center">Rust编写的高性能多线程HTTP下载器库，具有可自定义的报告器和资源解析策略。</p>
-</p>
-
-<p align="center">
-  <a href="https://www.rust-lang.org/" target="_blank"><img src="https://img.shields.io/badge/Rust-1.85%2B-blue"/></a>
-  <a href="https://crates.io/crates/vielpork" target="_blank"><img src="https://img.shields.io/crates/v/vielpork"/></a>
-  <a href="https://docs.rs/vielpork" target="_blank"><img src="https://img.shields.io/docsrs/vielpork/0.1.3"/></a>
-  <a href="https://github.com/islatri/vielpork" target="_blank"><img src="https://img.shields.io/badge/License-MIT-green.svg"/></a>
-
-</p>
-
-<p align="center">
-  <hr />
+# Vielpork
 
 [中文版本](README.md) | [English Version](README_EN.md)
 
-Vielpork是一个高性能的多线程HTTP下载器，由Rust编写,具有可自定义的报告器和资源解析策略。它提供：
+Vielpork 是一个小型的 Rust HTTP 文件下载库与命令行工具，提供可插拔的资源解析器
+和进度/结果报告器的 `Downloader`。项目仍在开发中：下面的支持矩阵描述当前代码
+真实支持的能力，也列出尚未实现的部分。
 
-- 🚀 多线程下载以获得最大速度
-- 📊 多种内置报告器适配大部分场景
-- 📦 丰富的路径策略选项与模板命名支持
-- 🔧 为不同下载场景提供可定制的资源解析策略
-- ⏯️ 支持全局与单个任务的暂停/恢复功能
+## 支持矩阵
 
-# 文档
+| 领域 | 当前状态 |
+| --- | --- |
+| 库（`lib` feature） | 支持；不依赖 `clap`、`indicatif` 即可编译。 |
+| CLI 二进制 `vielpork-cli`（`cli` feature，默认开启） | 支持。 |
+| 并发下载 | 支持在多个资源之间并发。`DownloadOptions::concurrency` 限制同时在处理的资源数量。 |
+| 单文件分块 / 多连接 Range 下载 | **未实现。** 每个资源以单个响应体顺序流式写入。 |
+| 断点续传 | 通过 `resume_download = true` 显式开启。发送 `Range: bytes=N-`，只有服务器返回 `206` 且 `Content-Range` 与请求偏移一致时才追加；若返回 `200`，则从字节 0 重新开始并截断旧文件。 |
+| 未知 `Content-Length` | 支持。`total_bytes` 报告为 `0`，最终大小取实际收到的字节数。 |
+| 重试 | `max_retries` 对失败的资源重试整个下载流程（两次尝试之间固定等待 100 ms）。 |
+| 请求超时 | `timeout` 设置 HTTP 客户端的连接超时和读取空闲超时（秒，`0` 表示禁用）。 |
+| `chunk_size`、`enable_range`、`rate_limit`、`per_connection_rate_limit`、`buffer_size`、`progress_interval` | 字段为向前兼容而保留，**尚未实现**。 |
+| WASM 绑定 / `wasm32` 目标 | 本仓库不包含。 |
+| 测试 | 离线；集成测试使用本地 TCP HTTP 夹具，不访问外部服务。 |
 
-1. English: [https://hakochest.github.io/vielpork-en/](https://hakochest.github.io/vielpork-en/)
-2. 中文: [https://hakochest.github.io/vielpork-cn/](https://hakochest.github.io/vielpork-cn/)
-
-```mermaid
-stateDiagram-v2
-    [*] --> GlobalInit
-    GlobalInit --> GlobalRunning: start_all()
-    GlobalRunning --> GlobalSuspended: pause_all()
-    GlobalSuspended --> GlobalRunning: resume_all()
-    GlobalRunning --> GlobalStopped: cancel_all()
-    GlobalStopped --> [*]
-    
-    state TaskStates {
-        [*] --> TaskPending
-        TaskPending --> TaskDownloading: start_task()
-        TaskDownloading --> TaskPaused: pause_task()
-        TaskPaused --> TaskDownloading: resume_task()
-        TaskDownloading --> TaskCanceled: cancel_task()
-        TaskDownloading --> TaskCompleted: finish()
-        TaskPaused --> TaskCanceled: cancel_task()
-        TaskCanceled --> [*]
-        TaskCompleted --> [*]
-    }
-    
-    GlobalSuspended --> TaskPaused : propagate
-    GlobalStopped --> TaskCanceled : propagate
-```
-
-## 相关项目
-
-- [osynic_downloader](https://github.com/osynicite/osynic_downloader): 基于vielpork的osu!谱面下载器，包含工具库和TUI应用
-
-![osynic_downloader.gif](https://s2.loli.net/2025/03/10/hasqOmgctyG4TWd.gif)
-
-## 核心特性
-
-- **多线程架构**：利用Rust的异步运行时进行并发的分块下载
-- **可扩展的报告系统**：
-  - 内置报告器：TUI进度条，CLI Boardcast 转 Mpsc 通道
-  - 通过Reporter trait实现自定义报告器
-- **智能解析**：
-  - 通过Resolver trait进行自定义解析逻辑
-- **恢复与韧性**：
-  - 继续上次中断的下载
-- **进度跟踪**：
-  - 实时速度计算
-  - ETA估算
-  - 详细的传输统计
+目前每个资源会先发起一次用于探测元数据的 `GET`（响应体被丢弃），然后再发起
+第二次 `GET` 获取正文；没有使用 `HEAD`。
 
 ## 安装
-
-添加到您的`Cargo.toml`：
 
 ```toml
 [dependencies]
 vielpork = "0.1.3"
 ```
 
-## Quick Start
+## 快速开始
 
-```rust
-use vielpork::downloader::Downloader;
-use vielpork::reporters::tui::TuiReporter;
-use vielpork::resolvers::url::UrlResolver;
-use vielpork::base::structs::DownloadOptions;
+```rust,no_run
 use vielpork::base::enums::DownloadResource;
+use vielpork::base::structs::DownloadOptions;
+use vielpork::downloader::Downloader;
 use vielpork::error::Result;
-
-use std::sync::Arc;
-use tokio::sync::Mutex;
+use vielpork::reporters::boardcast_mpsc::ReporterBoardcastMpsc;
+use vielpork::resolvers::url::UrlResolver;
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let options: DownloadOptions = DownloadOptions::default()
-        .with_save_path("fetch".to_string())
-        .with_concurrency(3);
+    let options = DownloadOptions::default()
+        .with_save_path("fetch")
+        .with_concurrency(2);
 
-    let downloader = Downloader::new(options, Box::new(UrlResolver::new()), Box::new(TuiReporter::new()));
+    let reporter = ReporterBoardcastMpsc::new(128);
+    let downloader = Downloader::new(
+        options,
+        Box::new(UrlResolver::new()),
+        Box::new(reporter),
+    )?;
 
-    let resources = vec![
-        DownloadResource::Url("https://example.com".to_string()),
-        DownloadResource::Url("https://example.com".to_string()),
-        DownloadResource::Url("https://example.com".to_string()),
-        DownloadResource::Url("https://example.com".to_string()),
-        DownloadResource::Url("https://example.com".to_string()),
-        DownloadResource::Url("https://example.com".to_string()),
-        DownloadResource::Url("https://example.com".to_string()),
-        DownloadResource::Url("https://example.com".to_string()),
-        DownloadResource::Url("https://example.com".to_string()),
-    ];
-
-    downloader.start(resources).await?;
-
-    loop {
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-        // Because of the async nature of the downloader, we need to keep the main thread alive
-    }
+    downloader
+        .download_multi(vec![
+            DownloadResource::Url("https://example.com/".to_string()),
+            DownloadResource::Url("https://example.org/".to_string()),
+        ])
+        .await?;
 
     Ok(())
 }
 ```
 
-## 内置选项
+`Downloader::new` 返回 `Result<Self>`：无效的代理、请求头或 TLS 配置会以错误返回，
+而不是 panic。`start()` 在后台 spawn 下载任务后立即返回；上面的 `download_multi()`
+会等待下载完成。`download_urls()` 与 `quick_download_multi()` 是
+`download_multi()` 的便捷封装。
 
-### 报告器
+## `DownloadOptions` 实际生效的字段
 
-- **TuiReporter**：基于`indicatif`库的终端进度条
-- **ReporterBoardcastMpsc**：一个广播进度更新到多个通道并用单个通道完成的报告器（使用示例：在Tonic gRPC服务器流中，rx类型只能是mpsc，因此我们需要将进度广播到mpsc通道，然后通过服务器将其发送到客户端）
+以下字段已经接入 HTTP 客户端或下载循环：
 
-### 解析器
+- `save_path`、`create_dirs`
+- `path_policy`（`naming`：`auto` / `custom`；`organization`：`flat` /
+  `by_type` / `by_domain` / `custom`；`conflict`：`overwrite` / `rename` /
+  `error`）
+- `headers`、`user_agent`、`timeout`、`max_redirects`、`tls_verify`、`proxy`
+- `concurrency`、`max_retries`、`resume_download`
 
-- **UrlResolver**：一个从URL下载资源的解析器，只是reqwest的简单包装
+其余字段为预留项，见上方支持矩阵。
 
-## 自定义组件
+## 文件名与模板
 
-您可以在`vielpork::base::traits`中查看所有trait并实现自己的组件。
+`naming = "auto"` 时，文件名优先取响应 `Content-Disposition` 中的文件名，其次取
+URL 路径最后一段（percent-decode 后），最后回退到随机 UUID。所有候选名都会先缩减为
+单个安全的路径组件；路径分隔符以及 Windows 非法字符会被替换或去除。
 
-### 自定义报告器
+`naming = "custom"` 时，`path_policy.template` 是 Handlebars 模板。可用值包括
+`{{url}}`、`{{domain}}`、`{{filename}}`、`{{ext}}`、`{{size}}`、
+`{{content_type}}`、`{{date}}`、`{{time}}`，以及 `{{resource_id}}`（仅
+`DownloadResource::Id` 资源）。内置 helper 包括 `date_format`、`file_extension`、
+`format_size`、`url_decode`、`uppercase`、`lowercase`、`filename_stem`。
+`PathPolicy::max_length` 按字符数限制文件名长度。
 
-- 这里有2个需要使用async_trait实现的trait：
-  - `ProgressReporter`：允许报告器处理进度更新的trait
-  - `ResultReporter`：允许报告器处理操作或任务的结果的trait
+`organization = "custom"` 会渲染 `path_policy.dir_template`；父目录跳转
+（`..`）会被拒绝。
 
-### 自定义解析器
+## 报告器与解析器
 
-- 这里只有1个需要使用async_trait实现的trait：
-  - `ResourceResolver`：允许解析器从特定来源下载资源的trait
+- `reporters::boardcast_mpsc::ReporterBoardcastMpsc`：向任意数量的订阅者广播
+  `ProgressEvent`，两种 feature 组合都可用。
+- `reporters::tui::TuiReporter`：基于 `indicatif` 的进度条，需要 `cli` feature。
 
-## 🤝 贡献指南
+自定义行为请实现 `vielpork::base::traits` 中的 `ProgressReporter`、
+`ResultReporter` 与 `ResourceResolver`。内置 `UrlResolver` 支持
+`DownloadResource::Url` 和 `DownloadResource::Resolved`。
 
-这个库是差不多一个上午写完的，所以肯定还有很多地方需要改进，目前也只是满足了我自己的项目需求，不能保证完全符合所有人的需求。
+## 持久化状态与续传
 
-以及我是一名Rust初学者，代码其中可能有很多不规范的地方，因为学习和编程的时间有限，给大家带来的困扰，还请见谅( >﹏<。)。
+存在时，`start()` 会读取 `save_path` 下的 `downloading.json`，并跳过记录状态为
+`Completed` 或 `Canceled` 的 URL。检查点写入 `downloading.json`（格式版本 `1`；
+没有 `version` 字段的旧文件按版本 `0` 接受，更高版本会被拒绝）。写入采用
+「临时文件 + rename」的原子方式；`download_multi()` 全部成功后删除检查点。若某个
+资源在重试后仍失败，检查点会保留，`download_multi()` 返回错误。
 
-所以，如果代码有任何问题，或者你有任何建议，欢迎提交PR或者Issue，我会尽快处理~
+暂停/恢复（`Downloader::pause`、`resume` 以及单任务的 `pause_task`、
+`resume_task`、`cancel_task`）在流式读取的数据块之间检查。
 
-如果你想贡献代码，请遵循以下规则：
+## CLI
 
-- 遵循Rust官方编码规范
-- 新增功能需附带测试用例
-- 提交前运行`cargo fmt`和`cargo clippy`
+```text
+vielpork-cli <URL> [OPTIONS]
+vielpork-cli download <URL> [OPTIONS]
+vielpork-cli config show|get <KEY>|set <KEY> <VALUE>|reset
+```
 
-## 📜 开源协议
+没有 scheme 的 URL 会自动补上 `https://`。命令行选项覆盖配置文件
+`vielpork/config.toml`（位置由 `dirs::config_dir()` 决定），可配置键为
+`download_dir`、`concurrency`、`timeout`、`max_retries`、`user_agent`。
+CLI 的 `--timeout`（默认 30 秒）限制整个下载操作，与库内单次请求超时是两回事。
+下载失败或超时时进程返回非零退出码。
 
-本项目基于 [MIT License](LICENSE) 开源，请尊重原作者的著作权。
+## 开发
 
-## 后记（或者说最开始的序章）
+```bash
+cargo fmt --all -- --check
+cargo clippy --all-targets --all-features --locked -- -D warnings
+cargo test --all-features --locked
+cargo check --no-default-features --features lib --locked
+```
 
-最开始找到了viel这个词，后面想了下rufen、ekstase、reichen
+声明的最低支持 Rust 版本（MSRV）为 `1.85.0`，由 CI 验证。CI 在 push 与
+pull request 上执行格式检查、带 `-D warnings` 的 Clippy、测试、仅库 feature
+组合以及 MSRV job。本仓库不包含发布自动化。
 
-但是正在我还在犹豫不决的时候，好朋友来寝室送了我一纸杯的熏猪肉丝
+## 许可证
 
-所以我就直接取名叫做vielpork了，这个名字的意思是很多猪肉丝
-
-但如果是功能描述的话，这个下载器主打的是多报道通道下载，所以也是很多报道
-
-report的vielpork很接近，也还不错
-
-对于连续吃了一个星期免费粥的我来说，这个名字已经很好了
-
-哦对了，水煮肉片也可以算是VielPork了
+MIT，详见 [LICENSE](LICENSE)。

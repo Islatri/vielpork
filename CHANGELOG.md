@@ -1,0 +1,113 @@
+# Changelog
+
+All notable changes to this project are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project aims to
+follow [Semantic Versioning](https://semver.org/). No new version is released by
+the maintenance changes below; they are `Unreleased` until a maintainer tags one.
+
+## [Unreleased]
+
+### Changed
+
+- `Downloader::new` now returns `Result<Self>` instead of panicking, and builds
+  the HTTP client from `DownloadOptions` (User-Agent, connect/read-idle timeout,
+  redirect limit, TLS verification, proxy, default headers).
+- `DownloadOptions::max_retries` is honoured: a failed resource is retried up to
+  that many times after the first attempt. `download_multi` returns an error
+  when any resource still fails and keeps the checkpoint for a later resume.
+- Downloaded filenames from `Content-Disposition`, URL paths and templates are
+  sanitized to a single safe path component. Percent-decoding now happens
+  before sanitizing, so encoded separators cannot escape `save_path`.
+- The CLI default timeout is now 30 seconds (matching the README and
+  `DownloadOptions::default`); `config set` rejects a zero concurrency/timeout.
+- The CLI returns a non-zero exit code when a download fails or times out.
+- `downloading.json` now carries `"version": 1`. Files without a `version` field
+  are treated as legacy version `0`; newer versions are rejected.
+- Refreshed `Cargo.lock` to the highest crate versions the declared Rust 1.85
+  MSRV accepts: `reqwest 0.13.5`, `tokio 1.54.2`, `rustls 0.23.49`,
+  `rustls-webpki 0.103.17`, `aws-lc-rs 1.20.0`, `aws-lc-sys 0.48.0`,
+  `h2 0.4.21`, `quinn-proto 0.11.19`, `quinn-udp 0.5.16`, `serde_json 1.0.157`,
+  `url 2.5.9`, `webpki-root-certs 1.0.12` and others. This clears the OSV
+  advisories that matched the April 2026 lock. The `pest` family is kept at
+  `2.8.6`: `pest 2.9.x` pulls `stacker`/`ar_archive_writer`, which does not
+  compile on Rust 1.85 (let-chains are used before they were stable). The
+  MSRV CI job guards this.
+- `Downloader::new` failing on invalid headers/proxy/TLS is a compatibility
+  change for callers: add `?` (or handle the error). The checkpoint version
+  field and safer filename rules are also visible behaviour changes.
+
+### Fixed
+
+- A streamed response without `Content-Length` was treated as a zero-byte file
+  and reported as an immediate success; unknown lengths now download the body
+  and report the actual received size.
+- `download_multi` failed at the end with "file not found" whenever no
+  `downloading.json` existed, and reported "All Tasks Completed" even when a
+  resource had failed.
+- Completed/canceled URLs were never skipped when loading a checkpoint because
+  the condition was always true.
+- Resume could duplicate a whole body when the server ignored `Range`, and the
+  `resume_download` option was ignored. Resume now appends only on a matching
+  `206`/`Content-Range` and truncates/restarts on `200`.
+- Downloading via `download_urls`/`download_multi` could deadlock in the `Idle`
+  state (a read lock was held while transitioning state); checkpoints written
+  while paused left the task stuck in `Paused` for every later chunk. State
+  guards are no longer held across awaits.
+- Progress math produced `NaN`/infinite values for zero elapsed time or zero
+  total size and could panic in `Duration::from_secs_f64`; results are now safe
+  and bounded.
+- `truncate_filename` could underflow or slice inside a multi-byte character;
+  it now truncates by character and preserves short extensions.
+- `filename*=ISO-8859-1''...` was decoded with `ISO-8859-10` and UTF-8 decoding
+  ran before percent-decoding for other encodings; extended values are now
+  percent-decoded to bytes and decoded with the declared charset.
+- `generate_task_id` could overflow on long URLs.
+- `DownloadResource::Params(vec![])` panicked when deriving the task id.
+- `ReporterBoardcastMpsc::new(0)` panicked; `send` now treats "no subscribers"
+  as a no-op and closed channels terminate the forwarding task instead of
+  sleeping forever.
+- Checkpoints are written atomically via a temporary file and rename.
+- `examples/tui.rs` and README no longer contain dead commented experiment code;
+  the README quick start is a `no_run` doctest and no longer hangs for 60+
+  seconds during `cargo test`.
+
+### Removed
+
+- Unused direct dependencies (`rand`, `tokio-stream`, `bytes`, `dotenvy`) and
+  unused `reqwest` features (`json`, `charset`); `Cargo.lock` was refreshed.
+- Stale design-summary documents (`docs/IMPROVEMENTS.md`,
+  `docs/CLI_DEVELOPMENT.md`, `docs/CONFIG_FEATURES.md`) that made unverified
+  claims; `docs/CLI.md` is the concise accurate replacement.
+- Network-dependent "tests" that hit google/bing/baidu and asserted nothing;
+  replaced by offline local-TCP integration tests.
+
+### Added
+
+- Offline integration suite for plain downloads, unknown length, content
+  disposition sanitizing, URL percent decoding, resume/Range/`200` fallback,
+  overwrite when resume is disabled, retries, the `Idle`-state regression,
+  empty downloads, zero concurrency and checkpoint filtering.
+- Unit tests for progress edge cases, Content-Disposition variants, filename
+  sanitizing/truncation, state format versioning, mpsc reporter lifecycle and
+  task id shapes.
+- CI workflow (fmt, Clippy `-D warnings`, tests, library-only feature set, MSRV
+  1.85.0), Dependabot config, issue/PR templates, `AGENTS.md`, `CONTRIBUTING.md`
+  and a rewritten `SECURITY.md`.
+
+### Known limitations
+
+- A single resource is still streamed sequentially; `chunk_size`, `enable_range`,
+  `rate_limit`, `per_connection_rate_limit`, `buffer_size` and
+  `progress_interval` are reserved and not implemented.
+- Each resource issues a probe `GET` before the body `GET`.
+- There are no WASM bindings and no release automation in this repository.
+- `chrono 0.4.x` is reported as unmaintained by RustSec advisory
+  `RUSTSEC-2026-0543`; there is no fixed release in the 0.4 line. Replacing
+  `chrono::DateTime<Utc>` in the public API is a follow-up breaking change.
+- The GitHub Actions workflow was added locally and has not run on GitHub in
+  this maintenance pass.
+
+## [0.1.3] - 2026-04-08
+
+- Previous release: CLI, docs and configuration (repository state before this
+  maintenance pass).
