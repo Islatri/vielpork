@@ -1,0 +1,39 @@
+name: Bug report
+description: Report incorrect behaviour or a crash in vielpork
+labels: []
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What happened, and what did you expect instead?
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Minimal reproduction
+      description: Code, CLI command, or a small synthetic input. Do not paste tokens or private downloads.
+      placeholder: |
+        ```rust
+        // ...
+        ```
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Crate/CLI version and Rust toolchain (`rustc --version`)
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: Platform
+      placeholder: Windows 11, Linux x86_64, ...
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Evidence
+      description: Error messages, logs, or test output with secrets removed.
