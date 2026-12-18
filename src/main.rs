@@ -283,8 +283,8 @@ fn handle_config(action: ConfigAction) -> Result<(), Box<dyn std::error::Error>>
 fn normalize_url(url: &str) -> String {
     let url = url.trim();
 
-    // Check if URL already has a protocol
-    if url.starts_with("http://") || url.starts_with("https://") || url.starts_with("ftp://") {
+    // Leave any explicit scheme alone; only add the default for bare hosts.
+    if url.contains("://") {
         url.to_string()
     } else {
         // Add https:// prefix for protocol-less URLs
@@ -311,6 +311,13 @@ fn merge_download_args(
     let timeout = timeout_arg.unwrap_or(config.timeout);
     let retries = retries_arg.unwrap_or(config.max_retries);
     let user_agent = user_agent_arg.or(config.user_agent);
+
+    if concurrency == 0 {
+        return Err("concurrency must be at least 1".to_string().into());
+    }
+    if timeout == 0 {
+        return Err("timeout must be at least 1 second".to_string().into());
+    }
 
     Ok((
         normalized_url,
@@ -359,7 +366,7 @@ async fn perform_download(
     let reporter = Box::new(ReporterBoardcastMpsc::new(128));
 
     // Create downloader
-    let downloader = Downloader::new(options, resolver, reporter.clone());
+    let downloader = Downloader::new(options, resolver, reporter.clone())?;
 
     if verbose {
         println!("✨ Downloader initialized");
@@ -518,24 +525,22 @@ async fn perform_download(
     )
     .await;
 
-    match download_result {
-        Ok(Ok(())) => {
-            // Download completed successfully - let monitor task report it
-        }
+    let result: Result<(), Box<dyn std::error::Error>> = match download_result {
+        Ok(Ok(())) => Ok(()),
         Ok(Err(e)) => {
             if verbose {
                 eprintln!("\n❌ Download error: {}", e);
             }
-            // Still give monitor task time to report Finish event if any
+            Err(e.into())
         }
         Err(_) => {
+            let _ = stop_tx.send(());
             if verbose {
                 eprintln!("\n⏱️  Download timeout after {} seconds", timeout);
             }
-            // Immediately stop monitor on timeout
-            let _ = stop_tx.send(());
+            Err(format!("download timed out after {timeout} seconds").into())
         }
-    }
+    };
 
     // Wait for the monitor task to finish and report completion
     // Give extra time for monitor to process remaining events
@@ -545,7 +550,7 @@ async fn perform_download(
         println!("✨ Download operation completed");
     }
 
-    Ok(())
+    result
 }
 
 /// Format bytes to human readable string

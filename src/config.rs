@@ -24,7 +24,7 @@ impl Default for Config {
         Self {
             download_dir: "downloads".to_string(),
             concurrency: 4,
-            timeout: 300, // 5 minutes - long enough for most downloads
+            timeout: 30,
             max_retries: 3,
             user_agent: None,
         }
@@ -46,7 +46,12 @@ impl ConfigManager {
     /// Ensure config directory exists
     pub fn ensure_config_dir() -> std::io::Result<()> {
         let config_path = Self::config_path();
-        let config_dir = config_path.parent().unwrap();
+        let config_dir = config_path.parent().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "config path has no parent directory",
+            )
+        })?;
         if !config_dir.exists() {
             fs::create_dir_all(config_dir)?;
         }
@@ -116,14 +121,22 @@ impl ConfigManager {
                 config.download_dir = value.to_string();
             }
             "concurrency" => {
-                config.concurrency = value
+                let parsed: u32 = value
                     .parse()
                     .map_err(|_| "Invalid concurrency value (must be number)".to_string())?;
+                if parsed == 0 {
+                    return Err("concurrency must be at least 1".to_string());
+                }
+                config.concurrency = parsed;
             }
             "timeout" => {
-                config.timeout = value
+                let parsed: u64 = value
                     .parse()
                     .map_err(|_| "Invalid timeout value (must be number)".to_string())?;
+                if parsed == 0 {
+                    return Err("timeout must be at least 1 second".to_string());
+                }
+                config.timeout = parsed;
             }
             "max_retries" => {
                 config.max_retries = value
@@ -159,5 +172,35 @@ mod tests {
         let toml_str = to_string_pretty(&config).unwrap();
         let parsed: Config = from_toml_str(&toml_str).unwrap();
         assert_eq!(config.download_dir, parsed.download_dir);
+        assert_eq!(config.timeout, parsed.timeout);
+        assert_eq!(config.max_retries, parsed.max_retries);
+        assert_eq!(config.user_agent, parsed.user_agent);
+    }
+
+    #[test]
+    fn test_get_and_set_round_trip() {
+        let mut config = Config::default();
+        for (key, value) in [
+            ("download_dir", "D:/Downloads"),
+            ("concurrency", "8"),
+            ("timeout", "60"),
+            ("max_retries", "5"),
+            ("user_agent", "MyDownloader/1.0"),
+        ] {
+            ConfigManager::set(&mut config, key, value).unwrap();
+            assert_eq!(ConfigManager::get(&config, key).as_deref(), Some(value));
+        }
+        assert!(ConfigManager::set(&mut config, "unknown", "x").is_err());
+    }
+
+    #[test]
+    fn test_invalid_numeric_values_are_rejected() {
+        let mut config = Config::default();
+        assert!(ConfigManager::set(&mut config, "concurrency", "0").is_err());
+        assert!(ConfigManager::set(&mut config, "concurrency", "abc").is_err());
+        assert!(ConfigManager::set(&mut config, "timeout", "0").is_err());
+        assert!(ConfigManager::set(&mut config, "max_retries", "abc").is_err());
+        assert_eq!(config.concurrency, 4);
+        assert_eq!(config.timeout, 30);
     }
 }

@@ -22,7 +22,7 @@ pub enum TaskState {
     Failed,
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub enum ProgressEvent {
     Start {
         task_id: u32,
