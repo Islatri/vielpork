@@ -155,8 +155,9 @@ cargo check --no-default-features --features lib --locked
 
 The declared minimum supported Rust version is `1.85.0` and is checked by CI.
 CI runs format, Clippy with `-D warnings`, tests, the library-only feature set,
-and the MSRV job on pushes and pull requests. There is no release automation
-in this repository.
+and the MSRV job on pushes and pull requests. Publishing to crates.io is a
+manual, dry-run-first workflow (`workflow_dispatch` only); see
+[RELEASING.md](RELEASING.md) and `docs/release-readiness.md`.
 
 ## License
 

@@ -9,7 +9,7 @@ keywords = ["downloader", "multi-threaded", "customization", "reqwest", "tokio"]
 categories = ["asynchronous", "network-programming"]
 license = "MIT"
 documentation = "https://docs.rs/vielpork"
-repository = "https://github.com/islatri/vielpork"
+repository = "https://github.com/Islatri/vielpork"
 
 [[bin]]
 name = "vielpork-cli"

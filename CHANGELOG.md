@@ -93,6 +93,11 @@ the maintenance changes below; they are `Unreleased` until a maintainer tags one
 - CI workflow (fmt, Clippy `-D warnings`, tests, library-only feature set, MSRV
   1.85.0), Dependabot config, issue/PR templates, `AGENTS.md`, `CONTRIBUTING.md`
   and a rewritten `SECURITY.md`.
+- Manual crates.io release automation: `workflow_dispatch`-only
+  `.github/workflows/publish.yml` (dry-run default, protected `release`
+  environment, OIDC Trusted Publishing, idempotent publish/finalize),
+  `scripts/release-*.mjs` / `scripts/trigger-release.mjs`, `RELEASING.md`, and
+  `docs/release-readiness.md`.
 
 ### Known limitations
 
@@ -100,7 +105,7 @@ the maintenance changes below; they are `Unreleased` until a maintainer tags one
   `rate_limit`, `per_connection_rate_limit`, `buffer_size` and
   `progress_interval` are reserved and not implemented.
 - Each resource issues a probe `GET` before the body `GET`.
-- There are no WASM bindings and no release automation in this repository.
+- There are no WASM bindings and no npm package; only crates.io is published.
 - `chrono 0.4.x` is reported as unmaintained by RustSec advisory
   `RUSTSEC-2026-0543`; there is no fixed release in the 0.4 line. Replacing
   `chrono::DateTime<Utc>` in the public API is a follow-up breaking change.
