@@ -14,12 +14,6 @@
 
 ## 待办
 
-- [ ] **P2-1 消除每个资源的重复探测 GET**
-  - 证据：`download_task` 先 GET 探测元数据并丢弃响应体，再发第二次 GET 下载。
-  - 范围：在保留 Range/续传语义的前提下复用探测响应或使用合理的 HEAD/探测
-    策略；减少对服务器的双倍请求。验收：夹具断言请求次数下降、Range/未知长度
-    行为不回归。
-
 - [ ] **P2-2 重试策略完善**
   - 范围：可配置退避（指数退避 + 上限）、区分可重试/不可重试错误、避免对
     4xx/解析/配置错误盲目重试；保持 `max_retries` 语义兼容。
@@ -55,6 +49,13 @@
 - [!] **WASM / npm 发布**：本仓库没有 WASM/npm 包，不在当前范围。
 
 ## 已完成
+
+- [x] **P2-1 消除每个资源的重复探测 GET**（GitHub #26）
+  - 证据：普通单流新下载复用探测响应当正文，`fresh_single_stream_download_reuses_metadata_response`
+    断言请求计数为 1；重试测试改为 2 次失败 + 1 次成功；续传/分块/未知长度/
+    限速/生命周期测试全部通过。WSL Rust 1.85.0：fmt、Clippy 通过；
+    `cargo test --all-features --locked` 68 passed（33 lib + 7 bin + 2 CLI +
+    24 集成 + 2 doctest）。README/CHANGELOG 已同步。
 
 - [x] **P1-3 暂停、取消、停止与检查点生命周期**（GitHub #24）
   - 证据：`stop()` 不再清空 tasks；全局 stop 把任务留在可恢复 `Paused`，

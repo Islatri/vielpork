@@ -21,6 +21,9 @@ the maintenance changes below; they are `Unreleased` until a maintainer tags one
 - The CLI default timeout is now 30 seconds (matching the README and
   `DownloadOptions::default`); `config set` rejects a zero concurrency/timeout.
 - The CLI returns a non-zero exit code when a download fails or times out.
+- Fresh single-stream downloads now reuse the initial metadata `GET` response as
+  the body instead of issuing a second `GET`; resume/Range-fallback paths still
+  request the body again when they need a Range offset.
 - `downloading.json` now carries `"version": 1`. Files without a `version` field
   are treated as legacy version `0`; newer versions are rejected.
 - `DownloadOptions::rate_limit` (shared by all tasks in one `download_multi`)

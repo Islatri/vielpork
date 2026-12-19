@@ -24,9 +24,10 @@ code actually does, including the parts that are not implemented yet.
 | WASM bindings / `wasm32` target | Not present in this repository. |
 | Tests | Offline; the integration tests use a local TCP HTTP fixture and do not call external services. |
 
-Each resource still makes a metadata probe `GET` (its response body is dropped)
-and then a body `GET`. Range-parallel downloads additionally make a one-byte
-Range probe (`Range: bytes=0-0`). `HEAD` is not used.
+Fresh single-stream downloads use the metadata `GET` response itself as the
+body (one request). Resume and Range-fallback paths issue a second `GET` when
+needed. Range-parallel downloads make a one-byte Range probe
+(`Range: bytes=0-0`) and then one `GET` per chunk. `HEAD` is not used.
 
 ## Installation
 

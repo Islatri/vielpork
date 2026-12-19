@@ -260,8 +260,8 @@ async fn retries_transient_server_errors() {
         request_count.load(Ordering::SeqCst),
         reporter.events()
     );
-    // Two failed probe requests, one successful probe and the final body request.
-    assert_eq!(request_count.load(Ordering::SeqCst), 4);
+    // Two failed probe requests, then one successful probe reused as the body.
+    assert_eq!(request_count.load(Ordering::SeqCst), 3);
     assert_eq!(
         std::fs::read_to_string(dir.join("flaky.txt")).unwrap(),
         "recovered"
@@ -757,4 +757,28 @@ async fn pause_task_and_resume_task_complete_a_slow_download() {
     );
     assert_eq!(std::fs::read(dir.join("slow-pause.bin")).unwrap(), body);
     assert!(!dir.join("downloading.json").exists());
+}
+
+#[tokio::test]
+async fn fresh_single_stream_download_reuses_metadata_response() {
+    let request_count = Arc::new(AtomicUsize::new(0));
+    let server_count = Arc::clone(&request_count);
+    let server = TestServer::start(move |_request| {
+        server_count.fetch_add(1, Ordering::SeqCst);
+        HttpResponse::ok("reused body")
+    });
+    let dir = TempDir::new();
+    let reporter = TestReporter::new();
+    let downloader = downloader(options_in(&dir), &reporter);
+
+    let result = downloader
+        .download_multi(vec![DownloadResource::Url(server.url("/reuse.txt"))])
+        .await;
+    assert!(result.is_ok(), "download failed: {:?}", result.err());
+    assert_eq!(request_count.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("reuse.txt")).unwrap(),
+        "reused body"
+    );
+    assert!(success(&reporter.events()).is_some());
 }
