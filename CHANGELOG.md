@@ -24,6 +24,12 @@ the maintenance changes below; they are `Unreleased` until a maintainer tags one
 - Fresh single-stream downloads now reuse the initial metadata `GET` response as
   the body instead of issuing a second `GET`; resume/Range-fallback paths still
   request the body again when they need a Range offset.
+- Retries now distinguish retryable errors (transient HTTP 408/425/429/5xx,
+  network/timeout/reset I/O) from permanent ones (e.g. 404, config or parse
+  errors) and use configurable exponential backoff
+  (`retry_base_delay_ms`, `retry_max_delay_ms`, `with_retry_backoff`; default
+  100 ms → 5000 ms cap). A downloaded-size mismatch now returns a retryable
+  error so `max_retries` actually applies.
 - `downloading.json` now carries `"version": 1`. Files without a `version` field
   are treated as legacy version `0`; newer versions are rejected.
 - `DownloadOptions::rate_limit` (shared by all tasks in one `download_multi`)

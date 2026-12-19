@@ -2,13 +2,63 @@ pub type Result<T> = core::result::Result<T, Error>;
 
 pub struct Error {
     inner: Box<ErrorKind>,
+    retryable: bool,
 }
 
 impl Error {
     pub fn new(kind: ErrorKind) -> Self {
+        let retryable = is_retryable_kind(&kind);
         Self {
             inner: Box::new(kind),
+            retryable,
         }
+    }
+
+    /// Build a generic error that the retry loop may try again.
+    pub fn retryable(message: impl Into<String>) -> Self {
+        Self {
+            inner: Box::new(ErrorKind::VielporkError(message.into())),
+            retryable: true,
+        }
+    }
+
+    /// Build a uniform HTTP status error; transient statuses are retryable.
+    pub fn http_status(status: reqwest::StatusCode) -> Self {
+        Self {
+            inner: Box::new(ErrorKind::VielporkError(format!("HTTP error: {status}"))),
+            retryable: is_retryable_status(status.as_u16()),
+        }
+    }
+
+    pub fn is_retryable(&self) -> bool {
+        self.retryable
+    }
+}
+
+fn is_retryable_status(status: u16) -> bool {
+    matches!(status, 408 | 425 | 429 | 500..=599)
+}
+
+fn is_retryable_kind(kind: &ErrorKind) -> bool {
+    match kind {
+        ErrorKind::ReqwestError(error) => {
+            if error.is_status() {
+                error
+                    .status()
+                    .is_some_and(|status| is_retryable_status(status.as_u16()))
+            } else {
+                !(error.is_builder() || error.is_redirect())
+            }
+        }
+        ErrorKind::StdIoError(error) => matches!(
+            error.kind(),
+            std::io::ErrorKind::Interrupted
+                | std::io::ErrorKind::TimedOut
+                | std::io::ErrorKind::WouldBlock
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+        ),
+        _ => false,
     }
 }
 

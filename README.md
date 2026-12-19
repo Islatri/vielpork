@@ -16,7 +16,7 @@ Vielpork 是一个小型的 Rust HTTP 文件下载库与命令行工具，提供
 | 单文件分块 / 多连接 Range 下载 | 在已知文件大小且服务器支持 Range 时启用：`enable_range = true` 且单字节 Range 探测成功时，按 `chunk_size`（或自动：总大小 ≥ 2 MiB 时 `chunk = clamp(total / (2 × concurrency), 256 KiB..= 8 MiB)`）切块并发请求；`concurrency` 限制同时请求数；各块写到 `<name>.part` 的对应偏移，全部成功后改名。服务器忽略 Range、未知长度、`chunk_size >= total` 或存在待续传的部分文件时回退单流。 |
 | 断点续传 | 需要 `enable_range = true` 且 `resume_download = true`。发送 `Range: bytes=N-`，只有服务器返回 `206` 且 `Content-Range` 与请求偏移一致时才追加；若返回 `200`，则从字节 0 重新开始并截断旧文件。 |
 | 未知 `Content-Length` | 支持。`total_bytes` 报告为 `0`，最终大小取实际收到的字节数。 |
-| 重试 | `max_retries` 对失败的资源重试整个下载流程（两次尝试之间固定等待 100 ms）。 |
+| 重试 | `max_retries` 只对可重试错误重试整个下载（HTTP 408/425/429/5xx、网络/超时/连接重置类 IO）；延迟为 `retry_base_delay_ms × 2^(attempt-1)`，上限 `retry_max_delay_ms`（默认 100 ms / 5000 ms），不可重试错误立即失败。 |
 | 请求超时 | `timeout` 设置 HTTP 客户端的连接超时和读取空闲超时（秒，`0` 表示禁用）。 |
 | 限速 | `rate_limit` 限制一次 `download_multi` 内所有任务共享的总字节速率；`per_connection_rate_limit` 限制单个连接。`None` 或 `0` 表示不限速。 |
 | 缓冲与进度 | `buffer_size` 是文件写缓冲区字节数（最小 1）；`progress_interval` 是 `update_progress` 上报的最小间隔毫秒数（`0` 表示每个 chunk 都上报）。完成时总会补发一次最终进度。 |
@@ -83,6 +83,7 @@ async fn main() -> Result<()> {
   `error`）
 - `headers`、`user_agent`、`timeout`、`max_redirects`、`tls_verify`、`proxy`
 - `concurrency`、`chunk_size`、`enable_range`、`max_retries`、`resume_download`
+- `retry_base_delay_ms`、`retry_max_delay_ms`（`with_retry_backoff(base_ms, max_ms)`）
 - `rate_limit`、`per_connection_rate_limit`、`buffer_size`、`progress_interval`
 
 ## 文件名与模板

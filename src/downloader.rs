@@ -152,6 +152,16 @@ impl RateLimiter {
     }
 }
 
+fn retry_delay(
+    attempt: u32,
+    base: std::time::Duration,
+    max: std::time::Duration,
+) -> std::time::Duration {
+    let shift = attempt.saturating_sub(1).min(31);
+    let factor = 1u32 << shift;
+    base.saturating_mul(factor).min(max)
+}
+
 #[derive(Clone)]
 struct DownloadSession {
     global_limiter: Arc<RateLimiter>,
@@ -573,6 +583,8 @@ impl Downloader {
         let concurrency_limit = options.concurrency as usize;
         let total_resources = resources.len();
         let max_attempts = options.max_retries.saturating_add(1);
+        let retry_base = std::time::Duration::from_millis(options.retry_base_delay_ms);
+        let retry_max = std::time::Duration::from_millis(options.retry_max_delay_ms);
         let session = DownloadSession {
             global_limiter: Arc::new(RateLimiter::new(options.rate_limit)),
             connection_limit: Arc::new(tokio::sync::Semaphore::new(concurrency_limit)),
@@ -588,13 +600,14 @@ impl Downloader {
                         attempts += 1;
                         match self.download_task(resource.clone(), session.clone()).await {
                             Ok(()) => return Ok(attempts),
-                            Err(error) if attempts >= max_attempts => {
+                            Err(error) if attempts >= max_attempts || !error.is_retryable() => {
+                                let retryable = error.is_retryable();
                                 self.reporter
                                     .finish_task(
                                         task_id,
                                         DownloadResult::Failed {
                                             error: error.to_string(),
-                                            retryable: false,
+                                            retryable,
                                         },
                                     )
                                     .await
@@ -602,7 +615,8 @@ impl Downloader {
                                 return Err((error, attempts));
                             }
                             Err(_) => {
-                                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                                tokio::time::sleep(retry_delay(attempts, retry_base, retry_max))
+                                    .await;
                             }
                         }
                     }
@@ -736,7 +750,7 @@ impl Downloader {
         let pre_request = apply_request_auth(self.client.get(resolved.url.as_str()), &resolved);
         let pre_response = pre_request.send().await?;
         if !pre_response.status().is_success() {
-            return Err(format!("HTTP error: {}", pre_response.status()).into());
+            return Err(Error::http_status(pre_response.status()));
         }
         let meta = DownloadMeta::from_headers(pre_response.headers());
         let mut pre_response = Some(pre_response);
@@ -863,7 +877,7 @@ impl Downloader {
             downloaded = 0;
             expected_total = response.content_length().or(expected_from_headers);
         } else {
-            return Err(format!("HTTP error: {status}").into());
+            return Err(Error::http_status(status));
         }
 
         let total_for_reporter = expected_total.unwrap_or(0);
@@ -1020,6 +1034,11 @@ impl Downloader {
                 .await?;
         } else {
             let total = expected_total.unwrap_or(0);
+            let mismatch = format!(
+                "Downloaded size mismatch: {} != {}",
+                final_size.len(),
+                total
+            );
             tokio::fs::remove_file(&file_path).await?;
             task.transition_state(TaskState::Failed).await?;
             self.reporter
@@ -1035,15 +1054,13 @@ impl Downloader {
                 .finish_task(
                     task_id,
                     DownloadResult::Failed {
-                        error: format!(
-                            "Downloaded size mismatch: {} != {}",
-                            final_size.len(),
-                            total
-                        ),
+                        error: mismatch.clone(),
                         retryable: true,
                     },
                 )
                 .await?;
+            self.save_state().await?;
+            return Err(Error::retryable(mismatch));
         }
 
         self.save_state().await?;
@@ -1181,13 +1198,7 @@ impl Downloader {
                     let request = apply_request_auth(request, resolved);
                     let response = request.send().await.map_err(ChunkFailure::from)?;
                     if response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
-                        return Err(ChunkFailure::Other(
-                            format!(
-                                "server returned {} for range chunk bytes={start}-{end}",
-                                response.status()
-                            )
-                            .into(),
-                        ));
+                        return Err(ChunkFailure::Other(Error::http_status(response.status())));
                     }
                     let range = response
                         .headers()
@@ -1198,9 +1209,9 @@ impl Downloader {
                         Some((range_start, Some(range_total)))
                             if range_start == start && range_total == total
                     ) {
-                        return Err(ChunkFailure::Other(
-                            format!("invalid Content-Range for chunk bytes={start}-{end}").into(),
-                        ));
+                        return Err(ChunkFailure::Other(Error::retryable(format!(
+                            "invalid Content-Range for chunk bytes={start}-{end}"
+                        ))));
                     }
 
                     let connection_limiter = RateLimiter::new(options.per_connection_rate_limit);
@@ -1227,10 +1238,9 @@ impl Downloader {
                         session.global_limiter.acquire(chunk.len() as u64).await;
                         let len = chunk.len() as u64;
                         if offset.checked_add(len).is_none_or(|next| next > end + 1) {
-                            return Err(ChunkFailure::Other(
-                                format!("server sent too many bytes for chunk bytes={start}-{end}")
-                                    .into(),
-                            ));
+                            return Err(ChunkFailure::Other(Error::retryable(format!(
+                                "server sent too many bytes for chunk bytes={start}-{end}"
+                            ))));
                         }
                         write_all_at(&shared_file, &chunk, offset)?;
                         offset += len;
@@ -1259,13 +1269,10 @@ impl Downloader {
                         }
                     }
                     if offset != end + 1 {
-                        return Err(ChunkFailure::Other(
-                            format!(
-                                "short range chunk bytes={start}-{end}: got {} bytes",
-                                offset - start
-                            )
-                            .into(),
-                        ));
+                        return Err(ChunkFailure::Other(Error::retryable(format!(
+                            "short range chunk bytes={start}-{end}: got {} bytes",
+                            offset - start
+                        ))));
                     }
                     drop(permit);
                     Ok::<(), ChunkFailure>(())
@@ -1560,6 +1567,32 @@ mod tests {
         assert_eq!(
             part_path_for(Path::new("a/b.bin")),
             PathBuf::from("a/b.bin.part")
+        );
+    }
+
+    #[test]
+    fn retry_delay_is_exponential_and_capped() {
+        let base = std::time::Duration::from_millis(50);
+        let max = std::time::Duration::from_millis(180);
+        assert_eq!(
+            retry_delay(1, base, max),
+            std::time::Duration::from_millis(50)
+        );
+        assert_eq!(
+            retry_delay(2, base, max),
+            std::time::Duration::from_millis(100)
+        );
+        assert_eq!(
+            retry_delay(3, base, max),
+            std::time::Duration::from_millis(180)
+        );
+        assert_eq!(
+            retry_delay(20, base, max),
+            std::time::Duration::from_millis(180)
+        );
+        assert_eq!(
+            retry_delay(1, std::time::Duration::ZERO, max),
+            std::time::Duration::ZERO
         );
     }
 }
