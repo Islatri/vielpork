@@ -27,6 +27,15 @@ the maintenance changes below; they are `Unreleased` until a maintainer tags one
   and `per_connection_rate_limit` now pace reads; `buffer_size` controls the
   file write buffer (minimum 1); `progress_interval` throttles progress
   updates (0 = every chunk) and a final update is always emitted.
+- `enable_range` and `chunk_size` now drive Range-parallel downloads. A
+  known-length file whose server honours a one-byte `Range: bytes=0-0` probe is
+  split into concurrent Range requests (`chunk_size`, or auto for totals ≥ 2
+  MiB: `clamp(total / (2 × concurrency), 256 KiB..= 8 MiB)`), written at
+  offsets of `<name>.part`, validated, and atomically renamed on success.
+  `enable_range = false` sends no Range requests (and disables `resume_download`);
+  servers ignoring Range, unknown lengths, `chunk_size >= total`, and partial
+  file resumes fall back to the single-stream path. `concurrency` now bounds
+  simultaneous HTTP requests shared by resources and chunks.
 - Refreshed `Cargo.lock` to the highest crate versions the declared Rust 1.85
   MSRV accepts: `reqwest 0.13.5`, `tokio 1.54.2`, `rustls 0.23.49`,
   `rustls-webpki 0.103.17`, `aws-lc-rs 1.20.0`, `aws-lc-sys 0.48.0`,
@@ -105,8 +114,10 @@ the maintenance changes below; they are `Unreleased` until a maintainer tags one
 
 ### Known limitations
 
-- A single resource is still streamed sequentially; `chunk_size` and
-  `enable_range` are reserved until range-parallel downloads are implemented.
+- Range-parallel downloads are not resumable mid-file: an interrupted chunked
+  download restarts from scratch, and Range support costs one extra one-byte
+  probe request. A partially existing file resumes through the single-stream
+  path.
 - `rate_limit` / `per_connection_rate_limit` are checked between network
   chunks, so a very large chunk can exceed the configured rate briefly.
 - Each resource issues a probe `GET` before the body `GET`.

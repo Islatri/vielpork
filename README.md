@@ -13,19 +13,19 @@ Vielpork 是一个小型的 Rust HTTP 文件下载库与命令行工具，提供
 | 库（`lib` feature） | 支持；不依赖 `clap`、`indicatif` 即可编译。 |
 | CLI 二进制 `vielpork-cli`（`cli` feature，默认开启） | 支持。 |
 | 并发下载 | 支持在多个资源之间并发。`DownloadOptions::concurrency` 限制同时在处理的资源数量。 |
-| 单文件分块 / 多连接 Range 下载 | **未实现。** 每个资源以单个响应体顺序流式写入。 |
-| 断点续传 | 通过 `resume_download = true` 显式开启。发送 `Range: bytes=N-`，只有服务器返回 `206` 且 `Content-Range` 与请求偏移一致时才追加；若返回 `200`，则从字节 0 重新开始并截断旧文件。 |
+| 单文件分块 / 多连接 Range 下载 | 在已知文件大小且服务器支持 Range 时启用：`enable_range = true` 且单字节 Range 探测成功时，按 `chunk_size`（或自动：总大小 ≥ 2 MiB 时 `chunk = clamp(total / (2 × concurrency), 256 KiB..= 8 MiB)`）切块并发请求；`concurrency` 限制同时请求数；各块写到 `<name>.part` 的对应偏移，全部成功后改名。服务器忽略 Range、未知长度、`chunk_size >= total` 或存在待续传的部分文件时回退单流。 |
+| 断点续传 | 需要 `enable_range = true` 且 `resume_download = true`。发送 `Range: bytes=N-`，只有服务器返回 `206` 且 `Content-Range` 与请求偏移一致时才追加；若返回 `200`，则从字节 0 重新开始并截断旧文件。 |
 | 未知 `Content-Length` | 支持。`total_bytes` 报告为 `0`，最终大小取实际收到的字节数。 |
 | 重试 | `max_retries` 对失败的资源重试整个下载流程（两次尝试之间固定等待 100 ms）。 |
 | 请求超时 | `timeout` 设置 HTTP 客户端的连接超时和读取空闲超时（秒，`0` 表示禁用）。 |
 | 限速 | `rate_limit` 限制一次 `download_multi` 内所有任务共享的总字节速率；`per_connection_rate_limit` 限制单个连接。`None` 或 `0` 表示不限速。 |
 | 缓冲与进度 | `buffer_size` 是文件写缓冲区字节数（最小 1）；`progress_interval` 是 `update_progress` 上报的最小间隔毫秒数（`0` 表示每个 chunk 都上报）。完成时总会补发一次最终进度。 |
-| 分块调优 | `chunk_size`、`enable_range` **尚未实现**（见上方分块下载一行）。 |
 | WASM 绑定 / `wasm32` 目标 | 本仓库不包含。 |
 | 测试 | 离线；集成测试使用本地 TCP HTTP 夹具，不访问外部服务。 |
 
-目前每个资源会先发起一次用于探测元数据的 `GET`（响应体被丢弃），然后再发起
-第二次 `GET` 获取正文；没有使用 `HEAD`。
+每个资源仍会先发起一次用于探测元数据的 `GET`（响应体被丢弃），再发起正文
+`GET`；分块下载额外发一次单字节 Range 探测（`Range: bytes=0-0`）。没有使用
+`HEAD`。
 
 ## 安装
 
@@ -82,10 +82,8 @@ async fn main() -> Result<()> {
   `by_type` / `by_domain` / `custom`；`conflict`：`overwrite` / `rename` /
   `error`）
 - `headers`、`user_agent`、`timeout`、`max_redirects`、`tls_verify`、`proxy`
-- `concurrency`、`max_retries`、`resume_download`
+- `concurrency`、`chunk_size`、`enable_range`、`max_retries`、`resume_download`
 - `rate_limit`、`per_connection_rate_limit`、`buffer_size`、`progress_interval`
-
-`chunk_size` 与 `enable_range` 在分块并行下载实现之前仍为预留项。
 
 ## 文件名与模板
 

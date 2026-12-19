@@ -54,9 +54,12 @@ pub struct DownloadOptions {
     // 并发控制
     /// 最大并发连接数
     pub concurrency: u32,
-    /// 预留：分块下载大小（尚未实现）
+    /// 分块并行下载的每块字节数。`None` 或 `0` 使用自动规则：已知大小不足
+    /// 2 MiB 时不分块；否则按并发数估算并限制在 256 KiB..=8 MiB。
+    /// 显式值不小于文件总大小时回退单流。
     pub chunk_size: Option<u64>,
-    /// 预留：是否启用范围请求（尚未实现；续传由 `resume_download` 控制）
+    /// 是否允许 Range 请求（并行分块与断点续传都需要）。`false` 时不发送任何
+    /// Range 请求，`resume_download` 也随之失效。
     pub enable_range: bool,
 
     // 流量控制
