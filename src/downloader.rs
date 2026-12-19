@@ -22,7 +22,7 @@ const STATE_FILE_NAME: &str = "downloading.json";
 
 #[derive(Clone)]
 pub struct Downloader {
-    client: reqwest::Client,
+    client: Arc<RwLock<reqwest::Client>>,
     options: Arc<RwLock<DownloadOptions>>,
     pub state: Arc<RwLock<DownloaderState>>,
     pub tasks: Arc<RwLock<Vec<DownloadTask>>>,
@@ -174,6 +174,7 @@ enum ChunkFailure {
 }
 
 struct ChunkedPlan<'a> {
+    client: &'a reqwest::Client,
     resolved: &'a ResolvedResource,
     options: &'a DownloadOptions,
     session: &'a DownloadSession,
@@ -286,6 +287,44 @@ fn write_all_at(file: &std::fs::File, mut buf: &[u8], mut offset: u64) -> std::i
     Ok(())
 }
 
+fn build_http_client(options: &DownloadOptions) -> Result<reqwest::Client> {
+    let mut builder = reqwest::ClientBuilder::new()
+        .user_agent(
+            options
+                .user_agent
+                .clone()
+                .unwrap_or_else(|| "vielpork".to_string()),
+        )
+        .redirect(reqwest::redirect::Policy::limited(
+            options.max_redirects as usize,
+        ))
+        .danger_accept_invalid_certs(!options.tls_verify);
+
+    if options.timeout > 0 {
+        let timeout = std::time::Duration::from_secs(options.timeout);
+        builder = builder.connect_timeout(timeout).read_timeout(timeout);
+    }
+    if let Some(proxy) = options.proxy.as_deref() {
+        builder = builder.proxy(
+            reqwest::Proxy::all(proxy).map_err(|e| format!("Invalid proxy configuration: {e}"))?,
+        );
+    }
+
+    let mut headers = reqwest::header::HeaderMap::new();
+    for (key, value) in &options.headers {
+        let name = reqwest::header::HeaderName::from_bytes(key.as_bytes())
+            .map_err(|e| format!("Invalid header name {key:?}: {e}"))?;
+        let value = reqwest::header::HeaderValue::from_str(value)
+            .map_err(|e| format!("Invalid header value for {key:?}: {e}"))?;
+        headers.append(name, value);
+    }
+    builder = builder.default_headers(headers);
+
+    builder
+        .build()
+        .map_err(|e| format!("Failed to build HTTP client: {e}").into())
+}
+
 impl Downloader {
     /// Build a downloader and its HTTP client from `options`.
     ///
@@ -296,44 +335,9 @@ impl Downloader {
         resolver: Box<dyn ResourceResolver>,
         reporter: Box<dyn CombinedReporter>,
     ) -> Result<Self> {
-        let mut builder = reqwest::ClientBuilder::new()
-            .user_agent(
-                options
-                    .user_agent
-                    .clone()
-                    .unwrap_or_else(|| "vielpork".to_string()),
-            )
-            .redirect(reqwest::redirect::Policy::limited(
-                options.max_redirects as usize,
-            ))
-            .danger_accept_invalid_certs(!options.tls_verify);
-
-        if options.timeout > 0 {
-            let timeout = std::time::Duration::from_secs(options.timeout);
-            builder = builder.connect_timeout(timeout).read_timeout(timeout);
-        }
-        if let Some(proxy) = options.proxy.as_deref() {
-            builder = builder.proxy(
-                reqwest::Proxy::all(proxy)
-                    .map_err(|e| format!("Invalid proxy configuration: {e}"))?,
-            );
-        }
-
-        let mut headers = reqwest::header::HeaderMap::new();
-        for (key, value) in &options.headers {
-            let name = reqwest::header::HeaderName::from_bytes(key.as_bytes())
-                .map_err(|e| format!("Invalid header name {key:?}: {e}"))?;
-            let value = reqwest::header::HeaderValue::from_str(value)
-                .map_err(|e| format!("Invalid header value for {key:?}: {e}"))?;
-            headers.append(name, value);
-        }
-        builder = builder.default_headers(headers);
-
-        let client = builder
-            .build()
-            .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
+        let client = build_http_client(&options)?;
         Ok(Self {
-            client,
+            client: Arc::new(RwLock::new(client)),
             options: Arc::new(RwLock::new(options)),
             state: Arc::new(RwLock::new(DownloaderState::default())),
             tasks: Arc::new(RwLock::new(Vec::new())),
@@ -364,16 +368,29 @@ impl Downloader {
             Err(format!("Cannot transition from {:?} to {:?}", *current, new_state).into())
         }
     }
-    pub async fn update_options(&self, options: DownloadOptions) -> Self {
+    /// Replace the stored options and rebuild the HTTP client from them.
+    ///
+    /// The new configuration applies to subsequent `download_multi` calls (each
+    /// download task snapshots the client when it starts); in-flight tasks keep
+    /// their snapshot. Invalid client configuration returns an error and leaves
+    /// both the previous options and client untouched.
+    pub async fn update_options(&self, options: DownloadOptions) -> Result<Self> {
+        let client = build_http_client(&options)?;
         *self.options.write().await = options;
-        self.clone()
+        *self.client.write().await = client;
+        Ok(self.clone())
     }
     pub async fn get_options(&self) -> DownloadOptions {
         self.options.read().await.clone()
     }
+    /// Snapshot of every known task, including Completed, Canceled, Paused and
+    /// Failed tasks. Tasks remain here until a retry replaces the same id or a
+    /// new `start()`/`init()` clears the list.
     pub async fn get_tasks(&self) -> Vec<DownloadTask> {
         self.tasks.read().await.clone()
     }
+    /// Snapshot of tasks whose state is currently `TaskState::Downloading`.
+    /// Pending, Paused, Completed, Canceled and Failed tasks are excluded.
     pub async fn get_downloading_tasks(&self) -> Vec<DownloadTask> {
         let tasks = self.tasks.read().await;
         futures::stream::iter(tasks.iter())
@@ -736,6 +753,7 @@ impl Downloader {
 
         let save_interval = tokio::time::Duration::from_secs(1);
         let mut last_save = tokio::time::Instant::now();
+        let client = self.client.read().await.clone();
 
         let task_id = task_id_for_resource(&resource);
         let resolved = self.resolver.resolve(&resource).await?;
@@ -747,7 +765,7 @@ impl Downloader {
             .acquire_owned()
             .await
             .map_err(|_| "download connection limiter was closed")?;
-        let pre_request = apply_request_auth(self.client.get(resolved.url.as_str()), &resolved);
+        let pre_request = apply_request_auth(client.get(resolved.url.as_str()), &resolved);
         let pre_response = pre_request.send().await?;
         if !pre_response.status().is_success() {
             return Err(Error::http_status(pre_response.status()));
@@ -798,6 +816,7 @@ impl Downloader {
                     chunk_size_for(total, options.chunk_size, options.concurrency)
                 {
                     let plan = ChunkedPlan {
+                        client: &client,
                         resolved: &resolved,
                         options: &options,
                         session: &session,
@@ -832,7 +851,7 @@ impl Downloader {
         } else {
             drop(pre_response.take());
             drop(probe_permit.take());
-            let mut request = self.client.get(resolved.url.as_str());
+            let mut request = client.get(resolved.url.as_str());
             if resume && existing_len > 0 {
                 request = request.header("Range", format!("bytes={existing_len}-"));
             }
@@ -1103,6 +1122,7 @@ impl Downloader {
 
     async fn download_chunked(&self, plan: &ChunkedPlan<'_>) -> Result<ChunkedOutcome> {
         let ChunkedPlan {
+            client,
             resolved,
             options,
             session,
@@ -1120,8 +1140,7 @@ impl Downloader {
             .acquire_owned()
             .await
             .map_err(|_| "download connection limiter was closed")?;
-        let probe_request = self
-            .client
+        let probe_request = client
             .get(resolved.url.as_str())
             .header("Range", "bytes=0-0");
         let probe_request = apply_request_auth(probe_request, resolved);
@@ -1191,8 +1210,7 @@ impl Downloader {
                     if !self.chunk_wait_until_active(task).await {
                         return Err(ChunkFailure::Canceled);
                     }
-                    let request = self
-                        .client
+                    let request = client
                         .get(resolved.url.as_str())
                         .header("Range", format!("bytes={start}-{end}"));
                     let request = apply_request_auth(request, resolved);

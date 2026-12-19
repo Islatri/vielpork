@@ -86,6 +86,10 @@ async fn main() -> Result<()> {
 - `retry_base_delay_ms`、`retry_max_delay_ms`（`with_retry_backoff(base_ms, max_ms)`）
 - `rate_limit`、`per_connection_rate_limit`、`buffer_size`、`progress_interval`
 
+`Downloader::update_options(options)` 返回 `Result<Self>`：会重建 HTTP client
+并替换后续 `download_multi` 使用的 options（任务启动时对 client 做快照，飞行中的
+任务不被强制改变）；无效配置返回错误且保留原 options/client。
+
 ## 文件名与模板
 
 `naming = "auto"` 时，文件名优先取响应 `Content-Disposition` 中的文件名，其次取

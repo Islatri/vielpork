@@ -30,6 +30,10 @@ the maintenance changes below; they are `Unreleased` until a maintainer tags one
   (`retry_base_delay_ms`, `retry_max_delay_ms`, `with_retry_backoff`; default
   100 ms → 5000 ms cap). A downloaded-size mismatch now returns a retryable
   error so `max_retries` actually applies.
+- `Downloader::update_options` now returns `Result<Self>` and rebuilds the HTTP
+  client, so changes to `user_agent`, `timeout`, proxy, headers or TLS settings
+  apply to later downloads; an invalid configuration leaves the old options and
+  client intact.
 - `downloading.json` now carries `"version": 1`. Files without a `version` field
   are treated as legacy version `0`; newer versions are rejected.
 - `DownloadOptions::rate_limit` (shared by all tasks in one `download_multi`)

@@ -4,10 +4,15 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DownloadProgress {
+    /// 已写入（或续传/分块已完成）的字节总数。
     pub bytes_downloaded: u64,
+    /// 预期总字节数；未知长度为 0（此时 `progress_percentage` 恒为 0）。
     pub total_bytes: u64,
+    /// 本次尝试开始以来的平均速率（字节/秒）；无法计算时为 0。
     pub rate: f64,
+    /// 预计剩余时间；已完成或无法估算时为 0。
     pub remaining_time: std::time::Duration,
+    /// 0..=100 的进度百分比；未知总量时为 0。
     pub progress_percentage: f64,
 }
 

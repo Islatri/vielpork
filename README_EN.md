@@ -89,6 +89,11 @@ The following fields are wired into the HTTP client or download loop:
 - `retry_base_delay_ms`, `retry_max_delay_ms` (`with_retry_backoff(base_ms, max_ms)`)
 - `rate_limit`, `per_connection_rate_limit`, `buffer_size`, `progress_interval`
 
+`Downloader::update_options(options)` returns `Result<Self>`: it rebuilds the
+HTTP client and replaces stored options for subsequent `download_multi` calls
+(each task snapshots the client when it starts). Invalid configuration returns
+an error and leaves the previous options and client unchanged.
+
 ## Filenames and templates
 
 For `naming = "auto"`, the filename is chosen from the response
