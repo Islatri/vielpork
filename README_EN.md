@@ -19,7 +19,9 @@ code actually does, including the parts that are not implemented yet.
 | Unknown `Content-Length` | Supported. `total_bytes` is reported as `0` and the final size is the number of bytes actually received. |
 | Retries | `max_retries` retries the whole download of a failed resource (fixed 100 ms delay between attempts). |
 | Request timeouts | `timeout` sets the HTTP client's connect and read-idle timeout in seconds (`0` disables it). |
-| `chunk_size`, `enable_range`, `rate_limit`, `per_connection_rate_limit`, `buffer_size`, `progress_interval` | Fields exist for forward compatibility but are **not implemented**. |
+| Rate limits | `rate_limit` caps the total byte rate shared by one `download_multi` call; `per_connection_rate_limit` caps each stream. `None` or `0` means unlimited. |
+| Buffer and progress tuning | `buffer_size` is the write-buffer capacity in bytes (minimum 1); `progress_interval` throttles `update_progress` calls in milliseconds (`0` = every chunk). A final progress update is always emitted. |
+| Chunk tuning | `chunk_size` and `enable_range` are **not implemented yet** (see the chunked row above). |
 | WASM bindings / `wasm32` target | Not present in this repository. |
 | Tests | Offline; the integration tests use a local TCP HTTP fixture and do not call external services. |
 
@@ -83,8 +85,10 @@ The following fields are wired into the HTTP client or download loop:
   `error`)
 - `headers`, `user_agent`, `timeout`, `max_redirects`, `tls_verify`, `proxy`
 - `concurrency`, `max_retries`, `resume_download`
+- `rate_limit`, `per_connection_rate_limit`, `buffer_size`, `progress_interval`
 
-The remaining fields are reserved: see the support matrix above.
+`chunk_size` and `enable_range` remain reserved until range-parallel downloads
+are implemented.
 
 ## Filenames and templates
 

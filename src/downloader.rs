@@ -14,7 +14,7 @@ use crate::template::{TemplateContext, TemplateRenderer};
 use futures::stream::StreamExt;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncWriteExt, BufWriter};
 use tokio::sync::RwLock;
 
 const STATE_FILE_NAME: &str = "downloading.json";
@@ -89,6 +89,67 @@ fn parse_content_range(value: Option<&str>) -> Option<(u64, Option<u64>)> {
         other => Some(other.parse().ok()?),
     };
     Some((start, total))
+}
+
+const MAX_RATE_LIMIT_WAIT_SECS: f64 = 31_536_000.0; // one year; absurd waits are clamped
+
+/// Schedule the next permitted write for a byte rate limit.
+///
+/// Returns the time to sleep from `now` and the new `next_available` instant.
+/// A zero rate or zero-byte write means unlimited.
+fn rate_limit_schedule(
+    now: std::time::Instant,
+    next_available: std::time::Instant,
+    bytes: u64,
+    rate: u64,
+) -> (std::time::Duration, std::time::Instant) {
+    if rate == 0 || bytes == 0 {
+        return (std::time::Duration::ZERO, next_available);
+    }
+    let start = next_available.max(now);
+    let seconds = (bytes as f64 / rate as f64).min(MAX_RATE_LIMIT_WAIT_SECS);
+    let duration = std::time::Duration::from_secs_f64(seconds);
+    let finish = start
+        .checked_add(duration)
+        .unwrap_or_else(|| now + duration);
+    (finish.saturating_duration_since(now), finish)
+}
+
+/// A small leaky-bucket limiter shared by tasks that need a common byte rate.
+struct RateLimiter {
+    rate: Option<u64>,
+    next_available: std::sync::Mutex<std::time::Instant>,
+}
+
+impl RateLimiter {
+    fn new(rate: Option<u64>) -> Self {
+        Self {
+            rate: rate.filter(|value| *value > 0),
+            next_available: std::sync::Mutex::new(std::time::Instant::now()),
+        }
+    }
+
+    async fn acquire(&self, bytes: u64) {
+        let Some(rate) = self.rate else {
+            return;
+        };
+        if bytes == 0 {
+            return;
+        }
+        let wait = {
+            let mut next = self
+                .next_available
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let (wait, new_next) =
+                rate_limit_schedule(std::time::Instant::now(), *next, bytes, rate);
+            *next = new_next;
+            wait
+        };
+        if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
+        }
+    }
 }
 
 impl Downloader {
@@ -390,30 +451,37 @@ impl Downloader {
         let concurrency_limit = options.concurrency as usize;
         let total_resources = resources.len();
         let max_attempts = options.max_retries.saturating_add(1);
+        let global_limiter = Arc::new(RateLimiter::new(options.rate_limit));
 
         let results = futures::stream::iter(resources)
-            .map(|resource| async move {
-                let task_id = task_id_for_resource(&resource);
-                let mut attempts = 0u32;
-                loop {
-                    attempts += 1;
-                    match self.download_task(resource.clone()).await {
-                        Ok(()) => return Ok(attempts),
-                        Err(error) if attempts >= max_attempts => {
-                            self.reporter
-                                .finish_task(
-                                    task_id,
-                                    DownloadResult::Failed {
-                                        error: error.to_string(),
-                                        retryable: false,
-                                    },
-                                )
-                                .await
-                                .ok();
-                            return Err((error, attempts));
-                        }
-                        Err(_) => {
-                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            .map(|resource| {
+                let global_limiter = Arc::clone(&global_limiter);
+                async move {
+                    let task_id = task_id_for_resource(&resource);
+                    let mut attempts = 0u32;
+                    loop {
+                        attempts += 1;
+                        match self
+                            .download_task(resource.clone(), Arc::clone(&global_limiter))
+                            .await
+                        {
+                            Ok(()) => return Ok(attempts),
+                            Err(error) if attempts >= max_attempts => {
+                                self.reporter
+                                    .finish_task(
+                                        task_id,
+                                        DownloadResult::Failed {
+                                            error: error.to_string(),
+                                            retryable: false,
+                                        },
+                                    )
+                                    .await
+                                    .ok();
+                                return Err((error, attempts));
+                            }
+                            Err(_) => {
+                                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                            }
                         }
                     }
                 }
@@ -500,7 +568,11 @@ impl Downloader {
         Ok(())
     }
 
-    async fn download_task(&self, resource: DownloadResource) -> Result<()> {
+    async fn download_task(
+        &self,
+        resource: DownloadResource,
+        global_limiter: Arc<RateLimiter>,
+    ) -> Result<()> {
         if *self.state.read().await == DownloaderState::Stopped {
             return Ok(());
         }
@@ -523,6 +595,9 @@ impl Downloader {
         let file_path = self.generate_path(&resource, &resolved, &meta).await?;
         let options = self.get_options().await;
         let resume = options.resume_download;
+        let connection_limiter = RateLimiter::new(options.per_connection_rate_limit);
+        let progress_interval = std::time::Duration::from_millis(options.progress_interval);
+        let mut last_progress = tokio::time::Instant::now();
 
         let expected_from_headers = meta.expected_size;
         let mut expected_total = expected_from_headers;
@@ -608,7 +683,7 @@ impl Downloader {
             .start_task(task_id, total_for_reporter)
             .await?;
 
-        let mut file = tokio::fs::OpenOptions::new()
+        let file = tokio::fs::OpenOptions::new()
             .create(true)
             .write(true)
             .append(append)
@@ -618,6 +693,7 @@ impl Downloader {
 
         let mut stream = response.bytes_stream();
         let start_time = tokio::time::Instant::now();
+        let mut file = BufWriter::with_capacity(options.buffer_size.max(1), file);
 
         while let Some(chunk) = stream.next().await {
             // Copy the state out of the lock instead of holding a read guard
@@ -670,10 +746,15 @@ impl Downloader {
             }
 
             let chunk = chunk?;
+            connection_limiter.acquire(chunk.len() as u64).await;
+            global_limiter.acquire(chunk.len() as u64).await;
             downloaded += chunk.len() as u64;
             let progress = self.calculate_progress(downloaded, total_for_reporter, start_time);
             *task.progress.lock().await = progress.clone();
-            self.reporter.update_progress(task_id, &progress).await?;
+            if progress_interval.is_zero() || last_progress.elapsed() >= progress_interval {
+                self.reporter.update_progress(task_id, &progress).await?;
+                last_progress = tokio::time::Instant::now();
+            }
 
             if last_save.elapsed() >= save_interval {
                 self.save_state().await?;
@@ -682,8 +763,16 @@ impl Downloader {
             file.write_all(&chunk).await?;
         }
 
+        file.flush().await?;
+        let file = file.into_inner();
         file.sync_all().await?;
         drop(file);
+
+        let final_progress = self.calculate_progress(downloaded, total_for_reporter, start_time);
+        *task.progress.lock().await = final_progress.clone();
+        self.reporter
+            .update_progress(task_id, &final_progress)
+            .await?;
 
         let final_size = tokio::fs::metadata(&file_path).await?;
         let completed = match expected_total {
@@ -913,5 +1002,30 @@ mod tests {
         let mut map = std::collections::HashMap::new();
         map.insert("id".to_string(), "9".to_string());
         assert_eq!(task_id_for_resource(&DownloadResource::HashMap(map)), 9);
+    }
+
+    #[test]
+    fn rate_limit_schedule_paces_bytes_and_handles_unlimited() {
+        let now = std::time::Instant::now();
+        let (wait, next) = rate_limit_schedule(now, now, 0, 1000);
+        assert_eq!(wait, std::time::Duration::ZERO);
+        assert_eq!(next, now);
+
+        let (wait, next) = rate_limit_schedule(now, now, 500, 1000);
+        assert!((wait.as_secs_f64() - 0.5).abs() < 1e-6);
+        assert!((next.duration_since(now).as_secs_f64() - 0.5).abs() < 1e-6);
+
+        let (wait, next2) = rate_limit_schedule(now, next, 500, 1000);
+        assert!((wait.as_secs_f64() - 1.0).abs() < 1e-6);
+        assert!((next2.duration_since(now).as_secs_f64() - 1.0).abs() < 1e-6);
+
+        let (wait, next) = rate_limit_schedule(now, now, 500, 0);
+        assert_eq!(wait, std::time::Duration::ZERO);
+        assert_eq!(next, now);
+
+        let future = now + std::time::Duration::from_secs(5);
+        let (wait, next) = rate_limit_schedule(now, future, 0, 1000);
+        assert_eq!(wait, std::time::Duration::ZERO);
+        assert_eq!(next, future);
     }
 }

@@ -60,9 +60,10 @@ pub struct DownloadOptions {
     pub enable_range: bool,
 
     // 流量控制
-    /// 预留：全局速率限制（字节/秒，尚未实现）
+    /// 全局速率限制（字节/秒）。同一次 `download_multi` 的所有任务共享；
+    /// `None` 或 `0` 表示不限速。
     pub rate_limit: Option<u64>,
-    /// 预留：每个连接的速率限制（字节/秒，尚未实现）
+    /// 每个连接的速率限制（字节/秒）。`None` 或 `0` 表示不限速。
     pub per_connection_rate_limit: Option<u64>,
 
     // 高级功能
@@ -72,9 +73,10 @@ pub struct DownloadOptions {
     pub proxy: Option<String>,
     /// 是否启用断点续传
     pub resume_download: bool,
-    /// 预留：下载缓冲区大小（字节，尚未实现）
+    /// 下载写入的缓冲区大小（字节），最小按 1 处理。
     pub buffer_size: usize,
-    /// 预留：进度更新频率（毫秒，尚未实现）
+    /// 进度上报的最小间隔（毫秒）。`0` 表示每个 chunk 都上报；
+    /// 下载完成时总会补发一次最终进度。
     pub progress_interval: u64,
 }
 
