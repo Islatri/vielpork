@@ -51,6 +51,12 @@ the maintenance changes below; they are `Unreleased` until a maintainer tags one
 
 ### Fixed
 
+- Stop/cancel are now observed within about 100 ms even while the server is not
+  sending chunks (single-stream and chunked workers); `stop()` no longer clears
+  the task list, so its checkpoint remains and tasks are left `Paused` for
+  resumption. An interrupted run keeps the checkpoint, returns an error and no
+  longer reports "All Tasks Completed". Unused cancellation-token/handle fields
+  were removed.
 - A streamed response without `Content-Length` was treated as a zero-byte file
   and reported as an immediate success; unknown lengths now download the body
   and report the actual received size.

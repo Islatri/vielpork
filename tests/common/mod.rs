@@ -35,6 +35,8 @@ pub struct HttpResponse {
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
     pub include_content_length: bool,
+    pub stream_chunk_size: Option<usize>,
+    pub stream_chunk_delay: Option<Duration>,
 }
 
 impl HttpResponse {
@@ -44,6 +46,8 @@ impl HttpResponse {
             headers: Vec::new(),
             body: body.into(),
             include_content_length: true,
+            stream_chunk_size: None,
+            stream_chunk_delay: None,
         }
     }
 
@@ -53,6 +57,8 @@ impl HttpResponse {
             headers: Vec::new(),
             body: body.into(),
             include_content_length: true,
+            stream_chunk_size: None,
+            stream_chunk_delay: None,
         }
     }
 
@@ -64,6 +70,13 @@ impl HttpResponse {
     /// Simulate a streamed response that has no `Content-Length` header.
     pub fn without_content_length(mut self) -> Self {
         self.include_content_length = false;
+        self
+    }
+
+    /// Send the body in `chunk_size` pieces with a delay after each piece.
+    pub fn with_stream_delay(mut self, chunk_size: usize, delay: Duration) -> Self {
+        self.stream_chunk_size = Some(chunk_size.max(1));
+        self.stream_chunk_delay = Some(delay);
         self
     }
 }
@@ -90,14 +103,21 @@ impl TestServer {
         let handle = thread::spawn(move || {
             while !stop_thread.load(Ordering::Relaxed) {
                 match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        // On Windows accepted sockets can inherit the listener's
-                        // non-blocking mode; force blocking reads for this connection.
-                        let _ = stream.set_nonblocking(false);
-                        if let Some(request) = read_request(&mut stream) {
-                            let response = handler(&request);
-                            let _ = write_response(&mut stream, &response);
-                        }
+                    Ok((stream, _)) => {
+                        // Handle each connection on its own thread so a slow body
+                        // cannot block the metadata/body probes of the same or
+                        // another download.
+                        let connection_handler = Arc::clone(&handler);
+                        thread::spawn(move || {
+                            let mut stream = stream;
+                            // On Windows accepted sockets can inherit the listener's
+                            // non-blocking mode; force blocking reads for this connection.
+                            let _ = stream.set_nonblocking(false);
+                            if let Some(request) = read_request(&mut stream) {
+                                let response = connection_handler(&request);
+                                let _ = write_response(&mut stream, &response);
+                            }
+                        });
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(1));
@@ -194,8 +214,19 @@ fn write_response(stream: &mut TcpStream, response: &HttpResponse) -> std::io::R
     }
     head.push_str("\r\n");
     stream.write_all(head.as_bytes())?;
-    stream.write_all(&response.body)?;
-    stream.flush()?;
+    match (response.stream_chunk_size, response.stream_chunk_delay) {
+        (Some(chunk_size), Some(delay)) => {
+            for piece in response.body.chunks(chunk_size.max(1)) {
+                stream.write_all(piece)?;
+                stream.flush()?;
+                thread::sleep(delay);
+            }
+        }
+        _ => {
+            stream.write_all(&response.body)?;
+            stream.flush()?;
+        }
+    }
     let _ = stream.shutdown(Shutdown::Both);
     Ok(())
 }

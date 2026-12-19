@@ -125,10 +125,14 @@ to `downloading.json` (format version `1`; files without a `version` field are
 accepted as legacy version `0`, newer versions are rejected). Checkpoints are
 written atomically (temporary file plus rename) and removed after a fully
 successful `download_multi()` run. When any resource fails after its retries,
-the checkpoint file is kept and `download_multi()` returns an error.
+or the run is interrupted by a global stop / canceled task, the checkpoint file
+is kept and `download_multi()` returns an error.
 
 Pause/resume (`Downloader::pause`, `resume`, and the per-task `pause_task`,
-`resume_task`, `cancel_task`) is checked between streamed chunks.
+`resume_task`, `cancel_task`) is checked between streamed chunks, and
+stop/cancel are also observed while waiting for the next chunk (100 ms polling).
+A global stop leaves active tasks `Paused` so the checkpoint stays resumable;
+an explicit `cancel_task` records `Canceled` and is skipped by the next `start()`.
 
 ## CLI
 

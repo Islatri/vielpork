@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use common::{HttpResponse, RecordedEvent, TempDir, TestReporter, TestServer};
 use vielpork::base::algorithms::generate_task_id;
-use vielpork::base::enums::{DownloadResource, DownloadResult, TaskState};
+use vielpork::base::enums::{DownloadResource, DownloadResult, DownloaderState, TaskState};
 use vielpork::base::structs::DownloadOptions;
 use vielpork::downloader::{Downloader, download_urls};
 use vielpork::resolvers::url::UrlResolver;
@@ -611,4 +611,150 @@ async fn failed_chunked_download_removes_partial_part_file() {
     assert!(!dir.join("broken.bin").exists());
     assert!(!dir.join("broken.bin.part").exists());
     assert!(success(&reporter.events()).is_none());
+}
+
+async fn wait_for_task_progress(downloader: &Downloader, timeout: Duration) -> u32 {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if let Some(task) = downloader.get_tasks().await.into_iter().next() {
+            if task.progress.lock().await.bytes_downloaded > 0 {
+                return task.id;
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!("download did not start writing within {timeout:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+fn slow_body_server(body: Vec<u8>) -> TestServer {
+    TestServer::start(move |_request| {
+        HttpResponse::ok(body.clone()).with_stream_delay(8 * 1024, Duration::from_millis(25))
+    })
+}
+
+#[tokio::test]
+async fn stop_is_responsive_during_slow_stream_and_keeps_resumable_checkpoint() {
+    let body = pattern_bytes(128 * 1024);
+    let server = slow_body_server(body.clone());
+    let dir = TempDir::new();
+    let reporter = TestReporter::new();
+    let downloader = downloader(options_in(&dir), &reporter);
+    let url = server.url("/slow-stop.bin");
+    let dl = downloader.clone();
+    let url_for_task = url.clone();
+    let handle = tokio::spawn(async move {
+        dl.download_multi(vec![DownloadResource::Url(url_for_task)])
+            .await
+    });
+
+    let _task_id = wait_for_task_progress(&downloader, Duration::from_secs(5)).await;
+    let stop_started = std::time::Instant::now();
+    downloader.stop().await.unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(2), handle)
+        .await
+        .expect("download did not react to stop within 2s")
+        .expect("download join failed");
+    assert!(result.is_err(), "stopped download must not return success");
+    assert!(stop_started.elapsed() < Duration::from_secs(2));
+    assert_eq!(*downloader.state.read().await, DownloaderState::Stopped);
+
+    let saved = std::fs::read_to_string(dir.join("downloading.json"))
+        .expect("stopped download should keep its checkpoint");
+    let saved = PersistentState::from_json(&saved).unwrap();
+    let record = saved
+        .tasks
+        .iter()
+        .find(|record| record.url == url)
+        .expect("stopped task should be present in checkpoint");
+    assert_eq!(
+        record.state,
+        TaskState::Paused,
+        "stopped task must stay resumable rather than becoming skipped Canceled"
+    );
+    assert!(!reporter.events().iter().any(|event| matches!(
+        event,
+        RecordedEvent::Operation { code: 200, message } if message.contains("All Tasks Completed")
+    )));
+}
+
+#[tokio::test]
+async fn cancel_task_is_responsive_during_slow_stream_and_keeps_checkpoint() {
+    let body = pattern_bytes(128 * 1024);
+    let server = slow_body_server(body.clone());
+    let dir = TempDir::new();
+    let reporter = TestReporter::new();
+    let downloader = downloader(options_in(&dir), &reporter);
+    let url = server.url("/slow-cancel.bin");
+    let dl = downloader.clone();
+    let url_for_task = url.clone();
+    let handle = tokio::spawn(async move {
+        dl.download_multi(vec![DownloadResource::Url(url_for_task)])
+            .await
+    });
+
+    let task_id = wait_for_task_progress(&downloader, Duration::from_secs(5)).await;
+    let cancel_started = std::time::Instant::now();
+    downloader.cancel_task(task_id).await.unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(2), handle)
+        .await
+        .expect("download did not react to cancel_task within 2s")
+        .expect("download join failed");
+    assert!(result.is_err(), "canceled download must not return success");
+    assert!(cancel_started.elapsed() < Duration::from_secs(2));
+
+    let tasks = downloader.get_tasks().await;
+    let task = tasks.iter().find(|task| task.id == task_id).unwrap();
+    assert_eq!(*task.state.read().await, TaskState::Canceled);
+    let saved = std::fs::read_to_string(dir.join("downloading.json"))
+        .expect("canceled task should keep its checkpoint");
+    let saved = PersistentState::from_json(&saved).unwrap();
+    assert_eq!(
+        saved
+            .tasks
+            .iter()
+            .find(|record| record.url == url)
+            .unwrap()
+            .state,
+        TaskState::Canceled
+    );
+    assert!(!reporter.events().iter().any(|event| matches!(
+        event,
+        RecordedEvent::Operation { code: 200, message } if message.contains("All Tasks Completed")
+    )));
+}
+
+#[tokio::test]
+async fn pause_task_and_resume_task_complete_a_slow_download() {
+    let body = pattern_bytes(128 * 1024);
+    let server = slow_body_server(body.clone());
+    let dir = TempDir::new();
+    let reporter = TestReporter::new();
+    let downloader = downloader(options_in(&dir), &reporter);
+    let url = server.url("/slow-pause.bin");
+    let dl = downloader.clone();
+    let handle =
+        tokio::spawn(async move { dl.download_multi(vec![DownloadResource::Url(url)]).await });
+
+    let task_id = wait_for_task_progress(&downloader, Duration::from_secs(5)).await;
+    downloader.pause_task(task_id).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    {
+        let tasks = downloader.get_tasks().await;
+        let task = tasks.iter().find(|task| task.id == task_id).unwrap();
+        assert_eq!(*task.state.read().await, TaskState::Paused);
+    }
+    downloader.resume_task(task_id).await.unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("resumed download did not finish within 5s")
+        .expect("download join failed");
+    assert!(
+        result.is_ok(),
+        "resumed download failed: {:?}",
+        result.err()
+    );
+    assert_eq!(std::fs::read(dir.join("slow-pause.bin")).unwrap(), body);
+    assert!(!dir.join("downloading.json").exists());
 }
