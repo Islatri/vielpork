@@ -29,7 +29,6 @@ pub struct Downloader {
     resolver: Arc<Box<dyn ResourceResolver>>,
     reporter: Arc<Box<dyn CombinedReporter>>,
     state_notifier: tokio::sync::broadcast::Sender<DownloaderState>,
-    cancel_token: tokio_util::sync::CancellationToken,
 }
 
 fn task_id_for_resource(resource: &DownloadResource) -> u32 {
@@ -331,7 +330,6 @@ impl Downloader {
             resolver: Arc::new(resolver),
             reporter: Arc::new(reporter),
             state_notifier: tokio::sync::broadcast::channel(128).0,
-            cancel_token: tokio_util::sync::CancellationToken::new(),
         })
     }
 
@@ -454,7 +452,6 @@ impl Downloader {
         self.transition_state(DownloaderState::Running).await
     }
     pub async fn stop(&self) -> Result<()> {
-        self.tasks.write().await.clear();
         self.transition_state(DownloaderState::Stopped).await
     }
     pub async fn init(&self) -> Result<()> {
@@ -631,8 +628,22 @@ impl Downloader {
             }
         }
 
+        let interrupted = if *self.state.read().await == DownloaderState::Stopped {
+            true
+        } else {
+            let tasks = self.tasks.read().await;
+            let mut canceled = false;
+            for task in tasks.iter() {
+                if *task.state.read().await == TaskState::Canceled {
+                    canceled = true;
+                    break;
+                }
+            }
+            canceled
+        };
+
         let state_path = PathBuf::from(&options.save_path).join(STATE_FILE_NAME);
-        if failed == 0 {
+        if failed == 0 && !interrupted {
             // A missing state file is the normal case for a fresh download.
             match tokio::fs::remove_file(&state_path).await {
                 Ok(()) => {}
@@ -648,6 +659,12 @@ impl Downloader {
                 )
                 .await?;
             Ok(())
+        } else if failed == 0 {
+            Err(format!(
+                "download interrupted; progress kept in {}",
+                state_path.display()
+            )
+            .into())
         } else {
             Err(format!(
                 "{failed} of {total_resources} download(s) failed; progress kept in {}",
@@ -658,7 +675,9 @@ impl Downloader {
     }
 
     async fn handle_stopped(&self, task_id: u32, task: &DownloadTask) -> Result<()> {
-        task.cancel().await?;
+        // Keep the task in a resumable state so the saved checkpoint is not
+        // skipped as Canceled on the next `start()`.
+        task.pause().await?;
         self.reporter
             .operation_result(
                 OperationType::Download,
@@ -672,7 +691,6 @@ impl Downloader {
             .finish_task(task_id, DownloadResult::Canceled)
             .await?;
         self.save_state().await?;
-        self.cancel_token.cancel();
         Ok(())
     }
 
@@ -855,7 +873,26 @@ impl Downloader {
         let start_time = tokio::time::Instant::now();
         let mut file = BufWriter::with_capacity(options.buffer_size.max(1), file);
 
-        while let Some(chunk) = stream.next().await {
+        loop {
+            let next_chunk = tokio::select! {
+                chunk = stream.next() => chunk,
+                _ = tokio::time::sleep(tokio::time::Duration::from_millis(100)) => {
+                    // React to stop/cancel even while the server sends nothing.
+                    if *self.state.read().await == DownloaderState::Stopped {
+                        return self.handle_stopped(task_id, &task).await;
+                    }
+                    if *task.state.read().await == TaskState::Canceled {
+                        return self.handle_canceled(task_id).await;
+                    }
+                    if *self.state.read().await == DownloaderState::Idle {
+                        self.transition_state(DownloaderState::Running).await?;
+                    }
+                    continue;
+                }
+            };
+            let Some(chunk) = next_chunk else {
+                break;
+            };
             // Copy the state out of the lock instead of holding a read guard
             // across awaits (which could deadlock against `transition_state`).
             let global_state = *self.state.read().await;
@@ -1148,7 +1185,19 @@ impl Downloader {
                     let connection_limiter = RateLimiter::new(options.per_connection_rate_limit);
                     let mut stream = response.bytes_stream();
                     let mut offset = start;
-                    while let Some(chunk) = stream.next().await {
+                    loop {
+                        let next_chunk = tokio::select! {
+                            chunk = stream.next() => chunk,
+                            _ = tokio::time::sleep(tokio::time::Duration::from_millis(100)) => {
+                                if !self.chunk_wait_until_active(task).await {
+                                    return Err(ChunkFailure::Canceled);
+                                }
+                                continue;
+                            }
+                        };
+                        let Some(chunk) = next_chunk else {
+                            break;
+                        };
                         if !self.chunk_wait_until_active(task).await {
                             return Err(ChunkFailure::Canceled);
                         }

@@ -117,10 +117,13 @@ URL 路径最后一段（percent-decode 后），最后回退到随机 UUID。�
 `Completed` 或 `Canceled` 的 URL。检查点写入 `downloading.json`（格式版本 `1`；
 没有 `version` 字段的旧文件按版本 `0` 接受，更高版本会被拒绝）。写入采用
 「临时文件 + rename」的原子方式；`download_multi()` 全部成功后删除检查点。若某个
-资源在重试后仍失败，检查点会保留，`download_multi()` 返回错误。
+资源在重试后仍失败，或被全局停止 / 单任务取消中断，检查点会保留，
+`download_multi()` 返回错误。
 
 暂停/恢复（`Downloader::pause`、`resume` 以及单任务的 `pause_task`、
-`resume_task`、`cancel_task`）在流式读取的数据块之间检查。
+`resume_task`、`cancel_task`）在流式读取的数据块之间检查；等待下一个数据块时
+也会通过 100ms 轮询观察停止/取消状态。全局停止把运行中任务留在可恢复的
+`Paused`，检查点保留；显式 `cancel_task` 记录 `Canceled`，下次 `start()` 会跳过。
 
 ## CLI
 

@@ -14,16 +14,6 @@
 
 ## 待办
 
-- [ ] **P1-3 暂停、取消、停止与检查点生命周期**
-  - 证据：`stop()` 先清空 `tasks` 再让任务写检查点；`cancel_token` 目前没有
-    任何检查点；任务 `handle` 永远为 `None`，取消只能等下一个网络 chunk；
-    `pause_task` 在无新数据时会延迟生效。
-  - 范围：让停止不丢/不写错状态；任务取消/暂停在网络等待中也能及时响应；
-    检查点保留已完成/未完成任务；错误/取消/完成状态一致；修复并发清空 tasks
-    的竞态。
-  - 验收：本地慢流夹具测试 stop/cancel/pause/resume/checkpoint 时序；
-    取消后不再写目标文件；state 文件内容与预期一致；全量门禁通过。
-
 - [ ] **P2-1 消除每个资源的重复探测 GET**
   - 证据：`download_task` 先 GET 探测元数据并丢弃响应体，再发第二次 GET 下载。
   - 范围：在保留 Range/续传语义的前提下复用探测响应或使用合理的 HEAD/探测
@@ -65,6 +55,19 @@
 - [!] **WASM / npm 发布**：本仓库没有 WASM/npm 包，不在当前范围。
 
 ## 已完成
+
+- [x] **P1-3 暂停、取消、停止与检查点生命周期**（GitHub #24）
+  - 证据：`stop()` 不再清空 tasks；全局 stop 把任务留在可恢复 `Paused`，
+    `cancel_task` 保持 `Canceled`；`download_multi` 在 stopped/canceled 时保留
+    checkpoint、返回 `Err`、不再报告 All Tasks Completed；单流/分块等待
+    `stream.next()` 时以 100 ms tick 检查停止/取消；移除未使用的
+    `cancel_token`/`handle`。
+  - 测试：`stop_is_responsive_during_slow_stream_and_keeps_resumable_checkpoint`、
+    `cancel_task_is_responsive_during_slow_stream_and_keeps_checkpoint`、
+    `pause_task_and_resume_task_complete_a_slow_download`（配合多线程
+    TestServer 与慢速分块 body 夹具）。
+  - WSL Rust 1.85.0：fmt、Clippy `-D warnings` 通过；`cargo test
+    --all-features --locked` 67 passed（33 lib + 7 bin + 2 CLI + 23 集成 + 2 doctest）。
 
 - [x] **P1-2 实现基于 HTTP Range 的并行分块下载**（GitHub #22）
   - 证据：WSL Rust 1.85.0 下 fmt、Clippy `-D warnings` 通过；`cargo test
