@@ -111,7 +111,8 @@ verified in WSL/Linux, including the 1.85 MSRV.
    `buffer_size`, `progress_interval` remain reserved/unimplemented and are
    documented as such. A single resource is still a sequential stream with a
    metadata probe GET.
-4. No WASM bindings/target and no release automation exist; none were added.
+4. No WASM bindings/target exist. (A crates.io-only release pipeline was added
+   after this maintenance pass on 2026-12-19; see `RELEASING.md`.)
 5. Windows native full-feature builds are blocked in this environment by the
    MSVC `c1.dll` D8050 error on `aws-lc-sys 0.48.0`; Linux/MSRV verification
    passed. CI uses `ubuntu-latest`.

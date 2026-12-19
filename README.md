@@ -146,7 +146,8 @@ cargo check --no-default-features --features lib --locked
 
 声明的最低支持 Rust 版本（MSRV）为 `1.85.0`，由 CI 验证。CI 在 push 与
 pull request 上执行格式检查、带 `-D warnings` 的 Clippy、测试、仅库 feature
-组合以及 MSRV job。本仓库不包含发布自动化。
+组合以及 MSRV job。发布到 crates.io 使用仅 `workflow_dispatch`、默认 dry-run
+的手动工作流，见 [RELEASING.md](RELEASING.md) 与 `docs/release-readiness.md`。
 
 ## 许可证
 
