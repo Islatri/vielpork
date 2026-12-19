@@ -452,3 +452,163 @@ async fn large_progress_interval_throttles_updates_and_still_emits_final_progres
     assert_eq!(updates.len(), 1, "expected only the final throttled update");
     assert_eq!(updates[0], (expected_task_id, body.len() as u64));
 }
+
+fn parse_byte_range(value: &str, total: usize) -> Option<(usize, usize)> {
+    let spec = value.strip_prefix("bytes=")?;
+    let (start, end) = spec.split_once('-')?;
+    let start: usize = start.parse().ok()?;
+    let end: usize = if end.is_empty() {
+        total.checked_sub(1)?
+    } else {
+        end.parse().ok()?
+    };
+    if start > end || end >= total {
+        return None;
+    }
+    Some((start, end))
+}
+
+fn ranged_response(body: &[u8], range: &str) -> HttpResponse {
+    match parse_byte_range(range, body.len()) {
+        Some((start, end)) => HttpResponse::status(206, body[start..=end].to_vec()).header(
+            "Content-Range",
+            &format!("bytes {start}-{end}/{}", body.len()),
+        ),
+        None => HttpResponse::status(416, "range not satisfiable"),
+    }
+}
+
+#[tokio::test]
+async fn chunked_download_uses_multiple_range_requests_and_matches_body() {
+    let body = pattern_bytes(300 * 1024);
+    let server_body = body.clone();
+    let seen_ranges = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = Arc::clone(&seen_ranges);
+    let server = TestServer::start(move |request| match request.header("range") {
+        Some(range) => {
+            seen.lock().unwrap().push(range.to_string());
+            ranged_response(&server_body, range)
+        }
+        None => HttpResponse::ok(server_body.clone()),
+    });
+    let dir = TempDir::new();
+    let reporter = TestReporter::new();
+    let mut options = options_in(&dir);
+    options.chunk_size = Some(64 * 1024);
+    options.concurrency = 3;
+    let downloader = downloader(options, &reporter);
+
+    let result = downloader
+        .download_multi(vec![DownloadResource::Url(server.url("/big.bin"))])
+        .await;
+    assert!(result.is_ok(), "download failed: {:?}", result.err());
+    assert_eq!(std::fs::read(dir.join("big.bin")).unwrap(), body);
+    assert!(!dir.join("big.bin.part").exists());
+    assert!(success(&reporter.events()).is_some());
+
+    let mut chunks: Vec<String> = seen_ranges
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|range| range.as_str() != "bytes=0-0")
+        .cloned()
+        .collect();
+    chunks.sort();
+    assert_eq!(
+        chunks,
+        vec![
+            "bytes=0-65535".to_string(),
+            "bytes=131072-196607".to_string(),
+            "bytes=196608-262143".to_string(),
+            "bytes=262144-307199".to_string(),
+            "bytes=65536-131071".to_string(),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn chunked_download_falls_back_to_single_stream_when_range_is_ignored() {
+    let body = pattern_bytes(128 * 1024);
+    let server_body = body.clone();
+    let seen_ranges = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = Arc::clone(&seen_ranges);
+    let server = TestServer::start(move |request| {
+        if let Some(range) = request.header("range") {
+            seen.lock().unwrap().push(range.to_string());
+        }
+        HttpResponse::ok(server_body.clone())
+    });
+    let dir = TempDir::new();
+    let reporter = TestReporter::new();
+    let mut options = options_in(&dir);
+    options.chunk_size = Some(16 * 1024);
+    let downloader = downloader(options, &reporter);
+
+    let result = downloader
+        .download_multi(vec![DownloadResource::Url(server.url("/norange.bin"))])
+        .await;
+    assert!(result.is_ok(), "download failed: {:?}", result.err());
+    assert_eq!(std::fs::read(dir.join("norange.bin")).unwrap(), body);
+    assert_eq!(
+        seen_ranges.lock().unwrap().as_slice(),
+        ["bytes=0-0".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn disabling_range_skips_all_range_requests_and_ignores_resume() {
+    let body = b"hello world".to_vec();
+    let server_body = body.clone();
+    let seen_ranges = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = Arc::clone(&seen_ranges);
+    let server = TestServer::start(move |request| {
+        if let Some(range) = request.header("range") {
+            seen.lock().unwrap().push(range.to_string());
+        }
+        HttpResponse::ok(server_body.clone())
+    });
+    let dir = TempDir::new();
+    std::fs::write(dir.join("file.bin"), "hello").unwrap();
+    let reporter = TestReporter::new();
+    let mut options = options_in(&dir);
+    options.enable_range = false;
+    options.resume_download = true;
+    options.chunk_size = Some(3);
+    let downloader = downloader(options, &reporter);
+
+    let result = downloader
+        .download_multi(vec![DownloadResource::Url(server.url("/file.bin"))])
+        .await;
+    assert!(result.is_ok(), "download failed: {:?}", result.err());
+    assert_eq!(std::fs::read(dir.join("file.bin")).unwrap(), body);
+    assert!(seen_ranges.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn failed_chunked_download_removes_partial_part_file() {
+    let body = pattern_bytes(128 * 1024);
+    let server_body = body.clone();
+    let server = TestServer::start(move |request| match request.header("range") {
+        None => HttpResponse::ok(server_body.clone()),
+        Some("bytes=0-0") => ranged_response(&server_body, "bytes=0-0"),
+        Some(range) => match parse_byte_range(range, server_body.len()) {
+            Some((start, _)) if start < 32 * 1024 => ranged_response(&server_body, range),
+            _ => HttpResponse::status(500, "chunk failed"),
+        },
+    });
+    let dir = TempDir::new();
+    let reporter = TestReporter::new();
+    let mut options = options_in(&dir);
+    options.chunk_size = Some(32 * 1024);
+    options.max_retries = 0;
+    options.concurrency = 1;
+    let downloader = downloader(options, &reporter);
+
+    let result = downloader
+        .download_multi(vec![DownloadResource::Url(server.url("/broken.bin"))])
+        .await;
+    assert!(result.is_err(), "download unexpectedly succeeded");
+    assert!(!dir.join("broken.bin").exists());
+    assert!(!dir.join("broken.bin.part").exists());
+    assert!(success(&reporter.events()).is_none());
+}

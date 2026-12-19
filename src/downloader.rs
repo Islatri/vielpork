@@ -8,12 +8,13 @@ use crate::base::enums::{
 };
 use crate::base::structs::{DownloadMeta, DownloadOptions, DownloadProgress, ResolvedResource};
 use crate::base::traits::{CombinedReporter, ResourceResolver};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::task::{CURRENT_STATE_VERSION, DownloadTask, PersistentState, TaskStateRecord};
 use crate::template::{TemplateContext, TemplateRenderer};
-use futures::stream::StreamExt;
-use std::path::PathBuf;
+use futures::stream::{StreamExt, TryStreamExt};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::io::{AsyncWriteExt, BufWriter};
 use tokio::sync::RwLock;
 
@@ -150,6 +151,130 @@ impl RateLimiter {
             tokio::time::sleep(wait).await;
         }
     }
+}
+
+#[derive(Clone)]
+struct DownloadSession {
+    global_limiter: Arc<RateLimiter>,
+    connection_limit: Arc<tokio::sync::Semaphore>,
+}
+
+enum ChunkFailure {
+    Canceled,
+    Other(Error),
+}
+
+struct ChunkedPlan<'a> {
+    resolved: &'a ResolvedResource,
+    options: &'a DownloadOptions,
+    session: &'a DownloadSession,
+    task_id: u32,
+    file_path: &'a Path,
+    total: u64,
+    chunk_size: u64,
+}
+
+impl From<Error> for ChunkFailure {
+    fn from(error: Error) -> Self {
+        Self::Other(error)
+    }
+}
+
+impl From<reqwest::Error> for ChunkFailure {
+    fn from(error: reqwest::Error) -> Self {
+        Self::Other(error.into())
+    }
+}
+
+impl From<std::io::Error> for ChunkFailure {
+    fn from(error: std::io::Error) -> Self {
+        Self::Other(error.into())
+    }
+}
+
+enum ChunkedOutcome {
+    Finished,
+    UnsupportedRange,
+}
+
+const AUTO_CHUNK_MIN_TOTAL: u64 = 2 * 1024 * 1024;
+const AUTO_CHUNK_MIN_SIZE: u64 = 256 * 1024;
+const AUTO_CHUNK_MAX_SIZE: u64 = 8 * 1024 * 1024;
+
+/// Decide whether a known-length response can be split into multiple Range
+/// requests. `None` means "use the single-stream path".
+fn chunk_size_for(total: u64, requested: Option<u64>, concurrency: u32) -> Option<u64> {
+    if total == 0 {
+        return None;
+    }
+    let size = match requested {
+        Some(size) if size > 0 => size,
+        _ => {
+            if total < AUTO_CHUNK_MIN_TOTAL {
+                return None;
+            }
+            let connections = u64::from(concurrency.max(1));
+            (total / connections.saturating_mul(2)).clamp(AUTO_CHUNK_MIN_SIZE, AUTO_CHUNK_MAX_SIZE)
+        }
+    };
+    if size >= total { None } else { Some(size) }
+}
+
+fn chunk_ranges(total: u64, chunk_size: u64) -> Vec<(u64, u64)> {
+    let mut ranges = Vec::new();
+    let mut start = 0u64;
+    while start < total {
+        let end = start
+            .saturating_add(chunk_size.saturating_sub(1))
+            .min(total - 1);
+        ranges.push((start, end));
+        start = end + 1;
+    }
+    ranges
+}
+
+fn part_path_for(file_path: &Path) -> PathBuf {
+    let mut name = file_path
+        .file_name()
+        .map(|name| name.to_os_string())
+        .unwrap_or_default();
+    name.push(".part");
+    file_path.with_file_name(name)
+}
+
+#[cfg(unix)]
+fn write_at_once(file: &std::fs::File, buf: &[u8], offset: u64) -> std::io::Result<usize> {
+    use std::os::unix::fs::FileExt;
+    file.write_at(buf, offset)
+}
+
+#[cfg(windows)]
+fn write_at_once(file: &std::fs::File, buf: &[u8], offset: u64) -> std::io::Result<usize> {
+    use std::os::windows::fs::FileExt;
+    file.seek_write(buf, offset)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn write_at_once(file: &std::fs::File, buf: &[u8], offset: u64) -> std::io::Result<usize> {
+    use std::io::{Seek, SeekFrom, Write};
+    let mut handle = file.try_clone()?;
+    handle.seek(SeekFrom::Start(offset))?;
+    handle.write(buf)
+}
+
+fn write_all_at(file: &std::fs::File, mut buf: &[u8], mut offset: u64) -> std::io::Result<()> {
+    while !buf.is_empty() {
+        let written = write_at_once(file, buf, offset)?;
+        if written == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "failed to write the whole range chunk",
+            ));
+        }
+        buf = &buf[written..];
+        offset += written as u64;
+    }
+    Ok(())
 }
 
 impl Downloader {
@@ -451,20 +576,20 @@ impl Downloader {
         let concurrency_limit = options.concurrency as usize;
         let total_resources = resources.len();
         let max_attempts = options.max_retries.saturating_add(1);
-        let global_limiter = Arc::new(RateLimiter::new(options.rate_limit));
+        let session = DownloadSession {
+            global_limiter: Arc::new(RateLimiter::new(options.rate_limit)),
+            connection_limit: Arc::new(tokio::sync::Semaphore::new(concurrency_limit)),
+        };
 
         let results = futures::stream::iter(resources)
             .map(|resource| {
-                let global_limiter = Arc::clone(&global_limiter);
+                let session = session.clone();
                 async move {
                     let task_id = task_id_for_resource(&resource);
                     let mut attempts = 0u32;
                     loop {
                         attempts += 1;
-                        match self
-                            .download_task(resource.clone(), Arc::clone(&global_limiter))
-                            .await
-                        {
+                        match self.download_task(resource.clone(), session.clone()).await {
                             Ok(()) => return Ok(attempts),
                             Err(error) if attempts >= max_attempts => {
                                 self.reporter
@@ -571,7 +696,7 @@ impl Downloader {
     async fn download_task(
         &self,
         resource: DownloadResource,
-        global_limiter: Arc<RateLimiter>,
+        session: DownloadSession,
     ) -> Result<()> {
         if *self.state.read().await == DownloaderState::Stopped {
             return Ok(());
@@ -584,6 +709,12 @@ impl Downloader {
         let resolved = self.resolver.resolve(&resource).await?;
 
         // First request discovers metadata: size, content type, suggested filename.
+        let probe_permit = session
+            .connection_limit
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| "download connection limiter was closed")?;
         let pre_request = apply_request_auth(self.client.get(resolved.url.as_str()), &resolved);
         let pre_response = pre_request.send().await?;
         if !pre_response.status().is_success() {
@@ -591,10 +722,12 @@ impl Downloader {
         }
         let meta = DownloadMeta::from_headers(pre_response.headers());
         drop(pre_response);
+        drop(probe_permit);
 
         let file_path = self.generate_path(&resource, &resolved, &meta).await?;
         let options = self.get_options().await;
-        let resume = options.resume_download;
+        // Resume is itself a Range request; disable both when Range is off.
+        let resume = options.resume_download && options.enable_range;
         let connection_limiter = RateLimiter::new(options.per_connection_rate_limit);
         let progress_interval = std::time::Duration::from_millis(options.progress_interval);
         let mut last_progress = tokio::time::Instant::now();
@@ -627,11 +760,38 @@ impl Downloader {
             return Ok(());
         }
 
+        if options.enable_range && existing_len == 0 {
+            if let Some(total) = expected_from_headers {
+                if let Some(chunk_size) =
+                    chunk_size_for(total, options.chunk_size, options.concurrency)
+                {
+                    let plan = ChunkedPlan {
+                        resolved: &resolved,
+                        options: &options,
+                        session: &session,
+                        task_id,
+                        file_path: &file_path,
+                        total,
+                        chunk_size,
+                    };
+                    if let ChunkedOutcome::Finished = self.download_chunked(&plan).await? {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+
         let mut request = self.client.get(resolved.url.as_str());
         if resume && existing_len > 0 {
             request = request.header("Range", format!("bytes={existing_len}-"));
         }
         let request = apply_request_auth(request, &resolved);
+        let _body_permit = session
+            .connection_limit
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| "download connection limiter was closed")?;
         let response = request.send().await?;
         let status = response.status();
 
@@ -747,7 +907,7 @@ impl Downloader {
 
             let chunk = chunk?;
             connection_limiter.acquire(chunk.len() as u64).await;
-            global_limiter.acquire(chunk.len() as u64).await;
+            session.global_limiter.acquire(chunk.len() as u64).await;
             downloaded += chunk.len() as u64;
             let progress = self.calculate_progress(downloaded, total_for_reporter, start_time);
             *task.progress.lock().await = progress.clone();
@@ -832,6 +992,282 @@ impl Downloader {
 
         Ok(())
     }
+
+    async fn chunk_wait_until_active(&self, task: &DownloadTask) -> bool {
+        loop {
+            if *self.state.read().await == DownloaderState::Stopped {
+                return false;
+            }
+            if *task.state.read().await == TaskState::Canceled {
+                return false;
+            }
+            if *self.state.read().await == DownloaderState::Suspended
+                || *task.state.read().await == TaskState::Paused
+            {
+                tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+                continue;
+            }
+            return true;
+        }
+    }
+
+    async fn cleanup_incomplete_chunked(
+        &self,
+        task_id: u32,
+        task: &DownloadTask,
+        part_path: &Path,
+    ) -> Result<()> {
+        let _ = tokio::fs::remove_file(part_path).await;
+        if *self.state.read().await == DownloaderState::Stopped {
+            self.handle_stopped(task_id, task).await?;
+        } else {
+            self.handle_canceled(task_id).await?;
+        }
+        Ok(())
+    }
+
+    async fn download_chunked(&self, plan: &ChunkedPlan<'_>) -> Result<ChunkedOutcome> {
+        let ChunkedPlan {
+            resolved,
+            options,
+            session,
+            task_id,
+            file_path,
+            total,
+            chunk_size,
+        } = *plan;
+
+        // A one-byte Range probe verifies that the server really honours Range
+        // requests before any partial file or task state is created.
+        let probe_permit = session
+            .connection_limit
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| "download connection limiter was closed")?;
+        let probe_request = self
+            .client
+            .get(resolved.url.as_str())
+            .header("Range", "bytes=0-0");
+        let probe_request = apply_request_auth(probe_request, resolved);
+        let probe_response = probe_request.send().await?;
+        let probe_range = probe_response
+            .headers()
+            .get("Content-Range")
+            .and_then(|value| value.to_str().ok());
+        let probe_ok = probe_response.status() == reqwest::StatusCode::PARTIAL_CONTENT
+            && parse_content_range(probe_range)
+                .is_some_and(|(start, range_total)| start == 0 && range_total == Some(total));
+        drop(probe_response);
+        drop(probe_permit);
+        if !probe_ok {
+            return Ok(ChunkedOutcome::UnsupportedRange);
+        }
+
+        let part_path = part_path_for(file_path);
+        let part_file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&part_path)?;
+        part_file.set_len(total)?;
+        let shared_file = Arc::new(part_file);
+
+        if *self.state.read().await == DownloaderState::Idle {
+            self.transition_state(DownloaderState::Running).await?;
+        }
+        let task = DownloadTask::new(
+            task_id,
+            resolved.url.clone(),
+            file_path.to_path_buf(),
+            total,
+        );
+        {
+            let mut tasks = self.tasks.write().await;
+            tasks.retain(|existing| existing.id != task_id);
+            tasks.push(task.clone());
+        }
+        task.start().await?;
+        self.reporter.start_task(task_id, total).await?;
+
+        let downloaded = Arc::new(AtomicU64::new(0));
+        let start_time = tokio::time::Instant::now();
+        let progress_interval = std::time::Duration::from_millis(options.progress_interval);
+        let last_progress = std::sync::Mutex::new(tokio::time::Instant::now());
+        let ranges = chunk_ranges(total, chunk_size);
+        let chunk_concurrency = (options.concurrency.max(1) as usize).min(ranges.len());
+
+        let workers = futures::stream::iter(ranges)
+            .map(|(start, end)| {
+                let shared_file = Arc::clone(&shared_file);
+                let downloaded = Arc::clone(&downloaded);
+                let last_progress = &last_progress;
+                let task = &task;
+                let session = session.clone();
+                async move {
+                    let permit = session
+                        .connection_limit
+                        .clone()
+                        .acquire_owned()
+                        .await
+                        .map_err(|_| {
+                            ChunkFailure::Other("download connection limiter was closed".into())
+                        })?;
+                    if !self.chunk_wait_until_active(task).await {
+                        return Err(ChunkFailure::Canceled);
+                    }
+                    let request = self
+                        .client
+                        .get(resolved.url.as_str())
+                        .header("Range", format!("bytes={start}-{end}"));
+                    let request = apply_request_auth(request, resolved);
+                    let response = request.send().await.map_err(ChunkFailure::from)?;
+                    if response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+                        return Err(ChunkFailure::Other(
+                            format!(
+                                "server returned {} for range chunk bytes={start}-{end}",
+                                response.status()
+                            )
+                            .into(),
+                        ));
+                    }
+                    let range = response
+                        .headers()
+                        .get("Content-Range")
+                        .and_then(|value| value.to_str().ok());
+                    if !matches!(
+                        parse_content_range(range),
+                        Some((range_start, Some(range_total)))
+                            if range_start == start && range_total == total
+                    ) {
+                        return Err(ChunkFailure::Other(
+                            format!("invalid Content-Range for chunk bytes={start}-{end}").into(),
+                        ));
+                    }
+
+                    let connection_limiter = RateLimiter::new(options.per_connection_rate_limit);
+                    let mut stream = response.bytes_stream();
+                    let mut offset = start;
+                    while let Some(chunk) = stream.next().await {
+                        if !self.chunk_wait_until_active(task).await {
+                            return Err(ChunkFailure::Canceled);
+                        }
+                        let chunk = chunk.map_err(ChunkFailure::from)?;
+                        connection_limiter.acquire(chunk.len() as u64).await;
+                        session.global_limiter.acquire(chunk.len() as u64).await;
+                        let len = chunk.len() as u64;
+                        if offset.checked_add(len).is_none_or(|next| next > end + 1) {
+                            return Err(ChunkFailure::Other(
+                                format!("server sent too many bytes for chunk bytes={start}-{end}")
+                                    .into(),
+                            ));
+                        }
+                        write_all_at(&shared_file, &chunk, offset)?;
+                        offset += len;
+                        let total_downloaded = downloaded.fetch_add(len, Ordering::SeqCst) + len;
+                        let report = if progress_interval.is_zero() {
+                            true
+                        } else {
+                            let mut last = last_progress
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            if last.elapsed() >= progress_interval {
+                                *last = tokio::time::Instant::now();
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if report {
+                            let progress =
+                                self.calculate_progress(total_downloaded, total, start_time);
+                            *task.progress.lock().await = progress.clone();
+                            self.reporter
+                                .update_progress(task_id, &progress)
+                                .await
+                                .map_err(ChunkFailure::from)?;
+                        }
+                    }
+                    if offset != end + 1 {
+                        return Err(ChunkFailure::Other(
+                            format!(
+                                "short range chunk bytes={start}-{end}: got {} bytes",
+                                offset - start
+                            )
+                            .into(),
+                        ));
+                    }
+                    drop(permit);
+                    Ok::<(), ChunkFailure>(())
+                }
+            })
+            .buffer_unordered(chunk_concurrency.max(1))
+            .try_collect::<Vec<()>>();
+
+        let result = workers.await;
+        drop(shared_file);
+        match result {
+            Ok(_) => {}
+            Err(ChunkFailure::Canceled) => {
+                self.cleanup_incomplete_chunked(task_id, &task, &part_path)
+                    .await?;
+                return Ok(ChunkedOutcome::Finished);
+            }
+            Err(ChunkFailure::Other(error)) => {
+                let _ = tokio::fs::remove_file(&part_path).await;
+                return Err(error);
+            }
+        }
+
+        if !self.chunk_wait_until_active(&task).await {
+            self.cleanup_incomplete_chunked(task_id, &task, &part_path)
+                .await?;
+            return Ok(ChunkedOutcome::Finished);
+        }
+        match *task.state.read().await {
+            TaskState::Pending => task.start().await?,
+            TaskState::Downloading => {}
+            TaskState::Canceled => {
+                self.cleanup_incomplete_chunked(task_id, &task, &part_path)
+                    .await?;
+                return Ok(ChunkedOutcome::Finished);
+            }
+            TaskState::Paused | TaskState::Failed | TaskState::Completed => {
+                let _ = tokio::fs::remove_file(&part_path).await;
+                return Err("download task is not in a runnable state".into());
+            }
+        }
+
+        tokio::fs::rename(&part_path, file_path).await?;
+        task.transition_state(TaskState::Completed).await?;
+        let final_progress = self.calculate_progress(total, total, start_time);
+        *task.progress.lock().await = final_progress.clone();
+        self.reporter
+            .update_progress(task_id, &final_progress)
+            .await?;
+        self.reporter
+            .operation_result(
+                OperationType::Download,
+                task_id,
+                200,
+                "Download task success".to_string(),
+            )
+            .await
+            .ok();
+        self.reporter
+            .finish_task(
+                task_id,
+                DownloadResult::Success {
+                    path: file_path.to_path_buf(),
+                    size: total,
+                    duration: start_time.elapsed(),
+                },
+            )
+            .await?;
+        self.save_state().await?;
+        Ok(ChunkedOutcome::Finished)
+    }
+
     pub async fn pause_task(&self, task_id: u32) -> Result<()> {
         let tasks = self.tasks.write().await;
         if let Some(task) = tasks.iter().find(|t| t.id == task_id) {
@@ -1027,5 +1463,33 @@ mod tests {
         let (wait, next) = rate_limit_schedule(now, future, 0, 1000);
         assert_eq!(wait, std::time::Duration::ZERO);
         assert_eq!(next, future);
+    }
+
+    #[test]
+    fn chunk_size_auto_rule_and_explicit_values() {
+        assert_eq!(chunk_size_for(1024, None, 4), None);
+        assert_eq!(
+            chunk_size_for(AUTO_CHUNK_MIN_TOTAL, None, 4),
+            Some(AUTO_CHUNK_MIN_SIZE)
+        );
+        assert_eq!(
+            chunk_size_for(100 * 1024 * 1024, None, 4),
+            Some(AUTO_CHUNK_MAX_SIZE)
+        );
+        assert_eq!(chunk_size_for(1024, Some(256), 4), Some(256));
+        assert_eq!(chunk_size_for(1024, Some(1024), 4), None);
+        assert_eq!(chunk_size_for(1024, Some(0), 4), None);
+        assert_eq!(chunk_size_for(0, Some(256), 4), None);
+    }
+
+    #[test]
+    fn chunk_ranges_cover_the_whole_file_without_gaps() {
+        assert_eq!(chunk_ranges(10, 3), vec![(0, 2), (3, 5), (6, 8), (9, 9)]);
+        assert_eq!(chunk_ranges(8, 4), vec![(0, 3), (4, 7)]);
+        assert_eq!(chunk_ranges(1, 10), vec![(0, 0)]);
+        assert_eq!(
+            part_path_for(Path::new("a/b.bin")),
+            PathBuf::from("a/b.bin.part")
+        );
     }
 }

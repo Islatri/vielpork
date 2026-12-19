@@ -14,16 +14,6 @@
 
 ## 待办
 
-- [ ] **P1-2 实现基于 HTTP Range 的并行分块下载**
-  - 范围：`enable_range`、`chunk_size`（None=自动规则）。对已知大小且服务器
-    支持 Range 的资源，拆分多个 Range 请求并并发下载（受并发/限速约束），
-    其余资源回退现有单流；分块写使用临时文件并在成功后原子改名，失败清理；
-    不把部分文件误判成已完成。
-  - 非目标：不把分块中间状态持久化到 `downloading.json`（先做整文件级安全语义）。
-  - 验收：本地 HTTP 夹具提供 Range 响应；多 chunk 内容与单流一致；非 206 /
-    不支持 Range 的服务端回退单流；`enable_range=false`、`chunk_size` 边界、
-    暂停/取消/失败路径测试；资源/连接并发遵守上限；CI 与 MSRV 绿。
-
 - [ ] **P1-3 暂停、取消、停止与检查点生命周期**
   - 证据：`stop()` 先清空 `tasks` 再让任务写检查点；`cancel_token` 目前没有
     任何检查点；任务 `handle` 永远为 `None`，取消只能等下一个网络 chunk；
@@ -75,6 +65,16 @@
 - [!] **WASM / npm 发布**：本仓库没有 WASM/npm 包，不在当前范围。
 
 ## 已完成
+
+- [x] **P1-2 实现基于 HTTP Range 的并行分块下载**（GitHub #22）
+  - 证据：WSL Rust 1.85.0 下 fmt、Clippy `-D warnings` 通过；`cargo test
+    --all-features --locked` 通过（lib 33 + bin 7 + CLI 2 + 集成 20 + doctest 2）。
+    新测试：`chunk_size_auto_rule_and_explicit_values`、`chunk_ranges_cover_the_whole_file_without_gaps`、
+    `chunked_download_uses_multiple_range_requests_and_matches_body`、
+    `chunked_download_falls_back_to_single_stream_when_range_is_ignored`、
+    `disabling_range_skips_all_range_requests_and_ignores_resume`、
+    `failed_chunked_download_removes_partial_part_file`。README/CHANGELOG/字段
+    文档已同步。非目标：分块中间进度断点续传（见已知限制）。
 
 - [x] **P1-1 让已声明但未生效的流量 / IO 选项真正工作**（GitHub #20）
   - 证据：共享 leaky-bucket 限速器（纯函数单测 `rate_limit_schedule_*`）；
