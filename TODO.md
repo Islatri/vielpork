@@ -1,0 +1,92 @@
+# TODO
+
+最后更新：2026-12-20
+
+> 状态：`[ ]` 待办 / `[~]` 进行中 / `[x]` 已完成并验证 / `[!]` 阻塞、暂缓或待确认
+
+当前方向：**暂不发布新版本，优先把库的功能补齐、行为做扎实**。发布流水线已经
+配置好（PR #18/#19，Issue #17），下一版本与 crates.io Trusted Publisher 等发布
+事项暂缓，不作为当前迭代的前置条件。
+
+## 进行中
+
+（当前没有进行中的条目；每轮开始把选中的待办改为 `[~]`，完成后移到“已完成”。）
+
+## 待办
+
+- [ ] **P1-2 实现基于 HTTP Range 的并行分块下载**
+  - 范围：`enable_range`、`chunk_size`（None=自动规则）。对已知大小且服务器
+    支持 Range 的资源，拆分多个 Range 请求并并发下载（受并发/限速约束），
+    其余资源回退现有单流；分块写使用临时文件并在成功后原子改名，失败清理；
+    不把部分文件误判成已完成。
+  - 非目标：不把分块中间状态持久化到 `downloading.json`（先做整文件级安全语义）。
+  - 验收：本地 HTTP 夹具提供 Range 响应；多 chunk 内容与单流一致；非 206 /
+    不支持 Range 的服务端回退单流；`enable_range=false`、`chunk_size` 边界、
+    暂停/取消/失败路径测试；资源/连接并发遵守上限；CI 与 MSRV 绿。
+
+- [ ] **P1-3 暂停、取消、停止与检查点生命周期**
+  - 证据：`stop()` 先清空 `tasks` 再让任务写检查点；`cancel_token` 目前没有
+    任何检查点；任务 `handle` 永远为 `None`，取消只能等下一个网络 chunk；
+    `pause_task` 在无新数据时会延迟生效。
+  - 范围：让停止不丢/不写错状态；任务取消/暂停在网络等待中也能及时响应；
+    检查点保留已完成/未完成任务；错误/取消/完成状态一致；修复并发清空 tasks
+    的竞态。
+  - 验收：本地慢流夹具测试 stop/cancel/pause/resume/checkpoint 时序；
+    取消后不再写目标文件；state 文件内容与预期一致；全量门禁通过。
+
+- [ ] **P2-1 消除每个资源的重复探测 GET**
+  - 证据：`download_task` 先 GET 探测元数据并丢弃响应体，再发第二次 GET 下载。
+  - 范围：在保留 Range/续传语义的前提下复用探测响应或使用合理的 HEAD/探测
+    策略；减少对服务器的双倍请求。验收：夹具断言请求次数下降、Range/未知长度
+    行为不回归。
+
+- [ ] **P2-2 重试策略完善**
+  - 范围：可配置退避（指数退避 + 上限）、区分可重试/不可重试错误、避免对
+    4xx/解析/配置错误盲目重试；保持 `max_retries` 语义兼容。
+  - 验收：夹具模拟瞬时失败/永久失败，断言尝试次数、耗时上界与最终错误。
+
+- [ ] **P2-3 任务/状态可观测性完善**
+  - 范围：`get_downloading_tasks`、`get_tasks`、`DownloadProgress` 在未知总量、
+    分块、续传、暂停时的含义清晰；`update_options` 的生效时机文档化/必要时
+    重建客户端；`OperationType::ChangeConcurrency` 等未使用枚举的处理。
+  - 验收：单测/集成测试覆盖；文档不再误导。
+
+- [ ] **P2-4 CLI 使用体验与功能完善**
+  - 范围：`config` 子命令、verbose/进度输出、超时与错误信息、`--help`、可能的
+    JSON/安静输出、配置路径与校验；与库新选项（限速/分块）对齐。
+  - 验收：CLI 子进程测试（成功/失败/超时/配置）通过；帮助文本与 README 一致。
+
+- [ ] **P3-1 文档、示例与支持矩阵同步**
+  - 每实现一项能力，更新 README.md / README_EN.md 的支持矩阵、`docs/CLI.md`、
+    `CHANGELOG.md`；保留“未实现/已知限制”的真实描述。
+  - 验收：文档中的字段状态与代码一致；`cargo test --doc` 编译通过。
+
+- [ ] **P3-2 测试夹具增强**
+  - 范围：慢流/分段响应、可断言 Range 头、错误注入、并发计数等本地 TCP
+    HTTP 夹具能力；测试保持完全离线。
+  - 验收：新功能测试无需真实网络或 sleep 猜测；全套件稳定通过。
+
+## 暂缓 / 待确认
+
+- [!] **发布（Issue #17）**：下一版本号尚未由维护者确认；crates.io Trusted
+  Publisher 还需在 crates.io 网页配置。发布工作流与 dry-run smoke test 已就绪
+  （`RELEASING.md`、`docs/release-readiness.md`），等决定发版时再继续，不阻塞
+  当前功能迭代。
+- [!] **WASM / npm 发布**：本仓库没有 WASM/npm 包，不在当前范围。
+
+## 已完成
+
+- [x] **P1-1 让已声明但未生效的流量 / IO 选项真正工作**（GitHub #20）
+  - 证据：共享 leaky-bucket 限速器（纯函数单测 `rate_limit_schedule_*`）；
+    集成测试 `rate_limit_throttles_download_but_keeps_content`、
+    `per_connection_rate_limit_throttles_download_but_keeps_content`、
+    `tiny_buffer_size_still_writes_the_complete_file`、
+    `large_progress_interval_throttles_updates_and_still_emits_final_progress`
+    均通过。WSL Rust 1.85.0：fmt、Clippy `-D warnings` 通过；`cargo test
+    --all-features --locked` 58 passed（31 lib + 7 bin + 2 CLI + 16 集成 + 2 doctest）。
+    README 支持矩阵、`DownloadOptions` 字段注释与 CHANGELOG 已同步。
+
+- [x] 2026-12-19 维护基线、正确性/安全修复、离线测试、CI/MSRV、文档与 Agent
+  基础设施、依赖告警清理、发布自动化与首次 dry-run。证据见
+  `docs/maintenance-2026-12-revival.md`、`docs/release-readiness.md`，
+  GitHub Issue #1–#8（全部关闭）、PR #9/#10/#11/#16/#18/#19。

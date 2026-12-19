@@ -18,7 +18,9 @@ Vielpork 是一个小型的 Rust HTTP 文件下载库与命令行工具，提供
 | 未知 `Content-Length` | 支持。`total_bytes` 报告为 `0`，最终大小取实际收到的字节数。 |
 | 重试 | `max_retries` 对失败的资源重试整个下载流程（两次尝试之间固定等待 100 ms）。 |
 | 请求超时 | `timeout` 设置 HTTP 客户端的连接超时和读取空闲超时（秒，`0` 表示禁用）。 |
-| `chunk_size`、`enable_range`、`rate_limit`、`per_connection_rate_limit`、`buffer_size`、`progress_interval` | 字段为向前兼容而保留，**尚未实现**。 |
+| 限速 | `rate_limit` 限制一次 `download_multi` 内所有任务共享的总字节速率；`per_connection_rate_limit` 限制单个连接。`None` 或 `0` 表示不限速。 |
+| 缓冲与进度 | `buffer_size` 是文件写缓冲区字节数（最小 1）；`progress_interval` 是 `update_progress` 上报的最小间隔毫秒数（`0` 表示每个 chunk 都上报）。完成时总会补发一次最终进度。 |
+| 分块调优 | `chunk_size`、`enable_range` **尚未实现**（见上方分块下载一行）。 |
 | WASM 绑定 / `wasm32` 目标 | 本仓库不包含。 |
 | 测试 | 离线；集成测试使用本地 TCP HTTP 夹具，不访问外部服务。 |
 
@@ -81,8 +83,9 @@ async fn main() -> Result<()> {
   `error`）
 - `headers`、`user_agent`、`timeout`、`max_redirects`、`tls_verify`、`proxy`
 - `concurrency`、`max_retries`、`resume_download`
+- `rate_limit`、`per_connection_rate_limit`、`buffer_size`、`progress_interval`
 
-其余字段为预留项，见上方支持矩阵。
+`chunk_size` 与 `enable_range` 在分块并行下载实现之前仍为预留项。
 
 ## 文件名与模板
 

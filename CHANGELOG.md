@@ -23,6 +23,10 @@ the maintenance changes below; they are `Unreleased` until a maintainer tags one
 - The CLI returns a non-zero exit code when a download fails or times out.
 - `downloading.json` now carries `"version": 1`. Files without a `version` field
   are treated as legacy version `0`; newer versions are rejected.
+- `DownloadOptions::rate_limit` (shared by all tasks in one `download_multi`)
+  and `per_connection_rate_limit` now pace reads; `buffer_size` controls the
+  file write buffer (minimum 1); `progress_interval` throttles progress
+  updates (0 = every chunk) and a final update is always emitted.
 - Refreshed `Cargo.lock` to the highest crate versions the declared Rust 1.85
   MSRV accepts: `reqwest 0.13.5`, `tokio 1.54.2`, `rustls 0.23.49`,
   `rustls-webpki 0.103.17`, `aws-lc-rs 1.20.0`, `aws-lc-sys 0.48.0`,
@@ -101,9 +105,10 @@ the maintenance changes below; they are `Unreleased` until a maintainer tags one
 
 ### Known limitations
 
-- A single resource is still streamed sequentially; `chunk_size`, `enable_range`,
-  `rate_limit`, `per_connection_rate_limit`, `buffer_size` and
-  `progress_interval` are reserved and not implemented.
+- A single resource is still streamed sequentially; `chunk_size` and
+  `enable_range` are reserved until range-parallel downloads are implemented.
+- `rate_limit` / `per_connection_rate_limit` are checked between network
+  chunks, so a very large chunk can exceed the configured rate briefly.
 - Each resource issues a probe `GET` before the body `GET`.
 - There are no WASM bindings and no npm package; only crates.io is published.
 - `chrono 0.4.x` is reported as unmaintained by RustSec advisory

@@ -354,3 +354,101 @@ async fn optimize_resources_skips_only_completed_and_canceled_urls() {
         ]
     );
 }
+
+fn pattern_bytes(len: usize) -> Vec<u8> {
+    (0..len).map(|index| (index % 251) as u8).collect()
+}
+
+#[tokio::test]
+async fn rate_limit_throttles_download_but_keeps_content() {
+    let body = pattern_bytes(64 * 1024);
+    let server_body = body.clone();
+    let server = TestServer::start(move |_request| HttpResponse::ok(server_body.clone()));
+    let dir = TempDir::new();
+    let reporter = TestReporter::new();
+    let options = options_in(&dir).with_rate_limit(128 * 1024);
+    let downloader = downloader(options, &reporter);
+
+    let started = std::time::Instant::now();
+    let result = downloader
+        .download_multi(vec![DownloadResource::Url(server.url("/limited.bin"))])
+        .await;
+    let elapsed = started.elapsed();
+    assert!(result.is_ok(), "download failed: {:?}", result.err());
+    assert_eq!(std::fs::read(dir.join("limited.bin")).unwrap(), body);
+    assert!(
+        elapsed >= Duration::from_millis(300),
+        "global rate limit was not applied (finished in {elapsed:?})"
+    );
+}
+
+#[tokio::test]
+async fn per_connection_rate_limit_throttles_download_but_keeps_content() {
+    let body = pattern_bytes(64 * 1024);
+    let server_body = body.clone();
+    let server = TestServer::start(move |_request| HttpResponse::ok(server_body.clone()));
+    let dir = TempDir::new();
+    let reporter = TestReporter::new();
+    let options = options_in(&dir).with_per_connection_rate_limit(128 * 1024);
+    let downloader = downloader(options, &reporter);
+
+    let started = std::time::Instant::now();
+    let result = downloader
+        .download_multi(vec![DownloadResource::Url(server.url("/limited-conn.bin"))])
+        .await;
+    let elapsed = started.elapsed();
+    assert!(result.is_ok(), "download failed: {:?}", result.err());
+    assert_eq!(std::fs::read(dir.join("limited-conn.bin")).unwrap(), body);
+    assert!(
+        elapsed >= Duration::from_millis(300),
+        "per-connection rate limit was not applied (finished in {elapsed:?})"
+    );
+}
+
+#[tokio::test]
+async fn tiny_buffer_size_still_writes_the_complete_file() {
+    let body = pattern_bytes(20 * 1024);
+    let server_body = body.clone();
+    let server = TestServer::start(move |_request| HttpResponse::ok(server_body.clone()));
+    let dir = TempDir::new();
+    let reporter = TestReporter::new();
+    let mut options = options_in(&dir);
+    options.buffer_size = 1;
+    let downloader = downloader(options, &reporter);
+
+    let result = downloader
+        .download_multi(vec![DownloadResource::Url(server.url("/buffered.bin"))])
+        .await;
+    assert!(result.is_ok(), "download failed: {:?}", result.err());
+    assert_eq!(std::fs::read(dir.join("buffered.bin")).unwrap(), body);
+}
+
+#[tokio::test]
+async fn large_progress_interval_throttles_updates_and_still_emits_final_progress() {
+    let body = pattern_bytes(64 * 1024);
+    let server_body = body.clone();
+    let server = TestServer::start(move |_request| HttpResponse::ok(server_body.clone()));
+    let dir = TempDir::new();
+    let reporter = TestReporter::new();
+    let mut options = options_in(&dir);
+    options.progress_interval = 60_000;
+    let downloader = downloader(options, &reporter);
+    let url = server.url("/progress.bin");
+    let expected_task_id = generate_task_id(&url);
+
+    let result = downloader
+        .download_multi(vec![DownloadResource::Url(url)])
+        .await;
+    assert!(result.is_ok(), "download failed: {:?}", result.err());
+
+    let updates: Vec<(u32, u64)> = reporter
+        .events()
+        .into_iter()
+        .filter_map(|event| match event {
+            RecordedEvent::Update { task_id, bytes } => Some((task_id, bytes)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(updates.len(), 1, "expected only the final throttled update");
+    assert_eq!(updates[0], (expected_task_id, body.len() as u64));
+}
