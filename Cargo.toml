@@ -58,7 +58,7 @@ regex = "1.12.3"
 # build on the declared MSRV (Rust 1.85). Keep the MSRV CI job in sync.
 handlebars = "6.4.0"
 uuid = { version = "1.23.0", features = ["v4"] }
-dirs = "5.0.1"
+dirs = "7.0.0"
 
 [features]
 default = ["lib","cli"]
