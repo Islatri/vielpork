@@ -14,12 +14,6 @@
 
 ## 待办
 
-- [ ] **P2-3 任务/状态可观测性完善**
-  - 范围：`get_downloading_tasks`、`get_tasks`、`DownloadProgress` 在未知总量、
-    分块、续传、暂停时的含义清晰；`update_options` 的生效时机文档化/必要时
-    重建客户端；`OperationType::ChangeConcurrency` 等未使用枚举的处理。
-  - 验收：单测/集成测试覆盖；文档不再误导。
-
 - [ ] **P2-4 CLI 使用体验与功能完善**
   - 范围：`config` 子命令、verbose/进度输出、超时与错误信息、`--help`、可能的
     JSON/安静输出、配置路径与校验；与库新选项（限速/分块）对齐。
@@ -44,6 +38,18 @@
 - [!] **WASM / npm 发布**：本仓库没有 WASM/npm 包，不在当前范围。
 
 ## 已完成
+
+- [x] **P2-3 任务/状态可观测性与 `update_options` 生效时机**（GitHub #30）
+  - 证据：提取 `build_http_client`；`Downloader` 持有 `Arc<RwLock<reqwest::Client>>`；
+    `update_options` 返回 `Result<Self>`，先重建 client 成功后同时替换 options/client，
+    失败保持原状；每个 download_task 启动时快照 client（chunked plan 也使用快照）。
+    `DownloadProgress` 字段、`get_tasks`/`get_downloading_tasks` 语义、预留
+    `OperationType` 已加文档；新增测试
+    `update_options_rebuilds_client_and_applies_new_user_agent`、
+    `update_options_rejects_invalid_proxy_and_preserves_previous_options`、
+    `task_queries_report_completed_and_downloading_states`。
+    WSL Rust 1.85.0：fmt、Clippy 通过；`cargo test --all-features --locked` 74 passed
+    （34 lib + 7 bin + 2 CLI + 29 集成 + 2 doctest）。README/CHANGELOG 同步。
 
 - [x] **P2-2 重试策略完善**（GitHub #28）
   - 证据：`Error` 增加 `is_retryable`/`http_status`/`retryable` 分类；5xx 与瞬时

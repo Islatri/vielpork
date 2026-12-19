@@ -857,3 +857,74 @@ async fn retry_backoff_is_exponential_and_capped() {
         "recovered after backoff"
     );
 }
+
+#[tokio::test]
+async fn update_options_rebuilds_client_and_applies_new_user_agent() {
+    let user_agents = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = Arc::clone(&user_agents);
+    let server = TestServer::start(move |request| {
+        if let Some(agent) = request.header("user-agent") {
+            seen.lock().unwrap().push(agent.to_string());
+        }
+        HttpResponse::ok("ok")
+    });
+    let dir = TempDir::new();
+    let reporter = TestReporter::new();
+    let mut options = options_in(&dir);
+    options.user_agent = Some("old-agent".to_string());
+    let downloader = downloader(options, &reporter);
+
+    let first = downloader
+        .download_multi(vec![DownloadResource::Url(server.url("/first.txt"))])
+        .await;
+    assert!(first.is_ok(), "first download failed: {:?}", first.err());
+    let mut updated = downloader.get_options().await;
+    updated.user_agent = Some("new-agent".to_string());
+    let returned = downloader.update_options(updated).await.unwrap();
+    assert_eq!(
+        returned.get_options().await.user_agent.as_deref(),
+        Some("new-agent")
+    );
+    let second = downloader
+        .download_multi(vec![DownloadResource::Url(server.url("/second.txt"))])
+        .await;
+    assert!(second.is_ok(), "second download failed: {:?}", second.err());
+
+    let agents = user_agents.lock().unwrap().clone();
+    assert_eq!(
+        agents,
+        vec!["old-agent".to_string(), "new-agent".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn update_options_rejects_invalid_proxy_and_preserves_previous_options() {
+    let dir = TempDir::new();
+    let reporter = TestReporter::new();
+    let downloader = downloader(options_in(&dir), &reporter);
+    let before = downloader.get_options().await;
+    let mut invalid = before.clone();
+    invalid.proxy = Some("://bad-proxy".to_string());
+
+    let error = downloader.update_options(invalid).await.err();
+    assert!(error.is_some(), "invalid proxy must be rejected");
+    let after = downloader.get_options().await;
+    assert_eq!(after.proxy, before.proxy);
+    assert_eq!(after.user_agent, before.user_agent);
+}
+
+#[tokio::test]
+async fn task_queries_report_completed_and_downloading_states() {
+    let server = TestServer::start(|_request| HttpResponse::ok("state body"));
+    let dir = TempDir::new();
+    let reporter = TestReporter::new();
+    let downloader = downloader(options_in(&dir), &reporter);
+    let result = downloader
+        .download_multi(vec![DownloadResource::Url(server.url("/state.txt"))])
+        .await;
+    assert!(result.is_ok(), "download failed: {:?}", result.err());
+    let tasks = downloader.get_tasks().await;
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(*tasks[0].state.read().await, TaskState::Completed);
+    assert!(downloader.get_downloading_tasks().await.is_empty());
+}
