@@ -739,8 +739,8 @@ impl Downloader {
             return Err(format!("HTTP error: {}", pre_response.status()).into());
         }
         let meta = DownloadMeta::from_headers(pre_response.headers());
-        drop(pre_response);
-        drop(probe_permit);
+        let mut pre_response = Some(pre_response);
+        let mut probe_permit = Some(probe_permit);
 
         let file_path = self.generate_path(&resource, &resolved, &meta).await?;
         let options = self.get_options().await;
@@ -792,6 +792,8 @@ impl Downloader {
                         total,
                         chunk_size,
                     };
+                    drop(pre_response.take());
+                    drop(probe_permit.take());
                     if let ChunkedOutcome::Finished = self.download_chunked(&plan).await? {
                         return Ok(());
                     }
@@ -799,18 +801,37 @@ impl Downloader {
             }
         }
 
-        let mut request = self.client.get(resolved.url.as_str());
-        if resume && existing_len > 0 {
-            request = request.header("Range", format!("bytes={existing_len}-"));
-        }
-        let request = apply_request_auth(request, &resolved);
-        let _body_permit = session
-            .connection_limit
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| "download connection limiter was closed")?;
-        let response = request.send().await?;
+        // For a fresh single-stream download the metadata response is already a
+        // regular GET; reuse it as the body response instead of downloading the
+        // resource twice.
+        let reuse_probe_response = !(resume && existing_len > 0)
+            && pre_response
+                .as_ref()
+                .is_some_and(|response| response.status() == reqwest::StatusCode::OK);
+        let (response, _body_permit) = if reuse_probe_response {
+            (
+                pre_response.take().expect("status checked above"),
+                probe_permit
+                    .take()
+                    .expect("probe permit kept together with the response"),
+            )
+        } else {
+            drop(pre_response.take());
+            drop(probe_permit.take());
+            let mut request = self.client.get(resolved.url.as_str());
+            if resume && existing_len > 0 {
+                request = request.header("Range", format!("bytes={existing_len}-"));
+            }
+            let request = apply_request_auth(request, &resolved);
+            let permit = session
+                .connection_limit
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| "download connection limiter was closed")?;
+            let response = request.send().await?;
+            (response, permit)
+        };
         let status = response.status();
 
         let mut append = false;
