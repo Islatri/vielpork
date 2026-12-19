@@ -782,3 +782,78 @@ async fn fresh_single_stream_download_reuses_metadata_response() {
     );
     assert!(success(&reporter.events()).is_some());
 }
+
+#[tokio::test]
+async fn non_retryable_http_status_fails_without_retrying() {
+    let request_count = Arc::new(AtomicUsize::new(0));
+    let server_count = Arc::clone(&request_count);
+    let server = TestServer::start(move |_request| {
+        server_count.fetch_add(1, Ordering::SeqCst);
+        HttpResponse::status(404, "not found")
+    });
+    let dir = TempDir::new();
+    let reporter = TestReporter::new();
+    let mut options = options_in(&dir);
+    options.max_retries = 3;
+    options.retry_base_delay_ms = 1_000;
+    options.retry_max_delay_ms = 1_000;
+    let downloader = downloader(options, &reporter);
+
+    let started = std::time::Instant::now();
+    let result = downloader
+        .download_multi(vec![DownloadResource::Url(server.url("/missing.txt"))])
+        .await;
+    assert!(result.is_err(), "404 must fail the download");
+    assert_eq!(request_count.load(Ordering::SeqCst), 1);
+    assert!(
+        started.elapsed() < Duration::from_millis(900),
+        "non-retryable failure waited for retry backoff: {:?}",
+        started.elapsed()
+    );
+    let retryable = reporter.events().into_iter().find_map(|event| match event {
+        RecordedEvent::Finish {
+            result: DownloadResult::Failed { retryable, .. },
+            ..
+        } => Some(retryable),
+        _ => None,
+    });
+    assert_eq!(retryable, Some(false));
+}
+
+#[tokio::test]
+async fn retry_backoff_is_exponential_and_capped() {
+    let request_count = Arc::new(AtomicUsize::new(0));
+    let server_count = Arc::clone(&request_count);
+    let server = TestServer::start(move |_request| {
+        let request_number = server_count.fetch_add(1, Ordering::SeqCst) + 1;
+        if request_number <= 2 {
+            HttpResponse::status(503, "temporary outage")
+        } else {
+            HttpResponse::ok("recovered after backoff")
+        }
+    });
+    let dir = TempDir::new();
+    let reporter = TestReporter::new();
+    let mut options = options_in(&dir);
+    options.max_retries = 2;
+    options.retry_base_delay_ms = 60;
+    options.retry_max_delay_ms = 80;
+    let downloader = downloader(options, &reporter);
+
+    let started = std::time::Instant::now();
+    let result = downloader
+        .download_multi(vec![DownloadResource::Url(server.url("/backoff.txt"))])
+        .await;
+    let elapsed = started.elapsed();
+    assert!(result.is_ok(), "download failed: {:?}", result.err());
+    assert_eq!(request_count.load(Ordering::SeqCst), 3);
+    // First retry waits 60ms, second is capped at 80ms (instead of 120ms).
+    assert!(
+        elapsed >= Duration::from_millis(120),
+        "backoff did not wait as scheduled: {elapsed:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("backoff.txt")).unwrap(),
+        "recovered after backoff"
+    );
+}

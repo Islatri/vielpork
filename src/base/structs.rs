@@ -72,6 +72,10 @@ pub struct DownloadOptions {
     // 高级功能
     /// 失败后重试整个下载流程的最大次数
     pub max_retries: u32,
+    /// 重试退避的起始间隔（毫秒）；第 n 次重试等待 base × 2^(n-1)
+    pub retry_base_delay_ms: u64,
+    /// 单次重试退避的最大间隔（毫秒）
+    pub retry_max_delay_ms: u64,
     /// 代理设置（支持http/https/socks5）
     pub proxy: Option<String>,
     /// 是否启用断点续传
@@ -100,6 +104,8 @@ impl Default for DownloadOptions {
             rate_limit: None,
             per_connection_rate_limit: None,
             max_retries: 3,
+            retry_base_delay_ms: 100,
+            retry_max_delay_ms: 5_000,
             proxy: None,
             resume_download: false,
             buffer_size: 8192,  // 8KB
@@ -151,6 +157,12 @@ impl DownloadOptions {
 
     pub fn with_resume_download(mut self, resume: bool) -> Self {
         self.resume_download = resume;
+        self
+    }
+
+    pub fn with_retry_backoff(mut self, base_ms: u64, max_ms: u64) -> Self {
+        self.retry_base_delay_ms = base_ms;
+        self.retry_max_delay_ms = max_ms;
         self
     }
 }

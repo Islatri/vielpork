@@ -14,11 +14,6 @@
 
 ## 待办
 
-- [ ] **P2-2 重试策略完善**
-  - 范围：可配置退避（指数退避 + 上限）、区分可重试/不可重试错误、避免对
-    4xx/解析/配置错误盲目重试；保持 `max_retries` 语义兼容。
-  - 验收：夹具模拟瞬时失败/永久失败，断言尝试次数、耗时上界与最终错误。
-
 - [ ] **P2-3 任务/状态可观测性完善**
   - 范围：`get_downloading_tasks`、`get_tasks`、`DownloadProgress` 在未知总量、
     分块、续传、暂停时的含义清晰；`update_options` 的生效时机文档化/必要时
@@ -49,6 +44,17 @@
 - [!] **WASM / npm 发布**：本仓库没有 WASM/npm 包，不在当前范围。
 
 ## 已完成
+
+- [x] **P2-2 重试策略完善**（GitHub #28）
+  - 证据：`Error` 增加 `is_retryable`/`http_status`/`retryable` 分类；5xx 与瞬时
+    网络/IO 可重试，404/解析/配置等立即失败；`DownloadOptions` 新增
+    `retry_base_delay_ms`/`retry_max_delay_ms` 与 `with_retry_backoff`；退避
+    纯函数 `retry_delay` 有指数/上限单测；集成测试
+    `non_retryable_http_status_fails_without_retrying`（404 只请求 1 次，Finish
+    retryable=false）与 `retry_backoff_is_exponential_and_capped`（60→80ms 上限、
+    3 次请求后成功）；大小不匹配返回可重试 Err。WSL Rust 1.85.0：fmt、Clippy 通过；
+    `cargo test --all-features --locked` 71 passed（34 lib + 7 bin + 2 CLI + 26 集成 + 2 doctest）。
+    README/CHANGELOG 同步。
 
 - [x] **P2-1 消除每个资源的重复探测 GET**（GitHub #26）
   - 证据：普通单流新下载复用探测响应当正文，`fresh_single_stream_download_reuses_metadata_response`

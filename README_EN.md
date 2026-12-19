@@ -17,7 +17,7 @@ code actually does, including the parts that are not implemented yet.
 | Chunked / range-parallel download of one file | Supported when `enable_range = true` (default), the size is known, and the server honours a one-byte Range probe: the file is split into Range chunks using `chunk_size` (or auto: total ≥ 2 MiB, chunk = clamp(total / (2 × concurrency), 256 KiB..= 8 MiB)). `concurrency` bounds simultaneous requests; chunks are written at offsets of `<name>.part` and renamed on success. Servers that ignore Range, unknown lengths, `chunk_size >= total`, or partial-file resume fall back to the single-stream path. |
 | Resume | Requires `enable_range = true` and `resume_download = true`. Sends `Range: bytes=N-`, appends only when the server returns `206` with a matching `Content-Range`; a `200` reply restarts from byte zero and truncates the old file. |
 | Unknown `Content-Length` | Supported. `total_bytes` is reported as `0` and the final size is the number of bytes actually received. |
-| Retries | `max_retries` retries the whole download of a failed resource (fixed 100 ms delay between attempts). |
+| Retries | `max_retries` retries a failed resource only for retryable errors (HTTP 408/425/429/5xx, network/timeout/reset IO). Delays are `retry_base_delay_ms × 2^(attempt-1)` capped at `retry_max_delay_ms` (defaults 100 ms / 5000 ms); non-retryable errors fail immediately. |
 | Request timeouts | `timeout` sets the HTTP client's connect and read-idle timeout in seconds (`0` disables it). |
 | Rate limits | `rate_limit` caps the total byte rate shared by one `download_multi` call; `per_connection_rate_limit` caps each stream. `None` or `0` means unlimited. |
 | Buffer and progress tuning | `buffer_size` is the write-buffer capacity in bytes (minimum 1); `progress_interval` throttles `update_progress` calls in milliseconds (`0` = every chunk). A final progress update is always emitted. |
@@ -86,6 +86,7 @@ The following fields are wired into the HTTP client or download loop:
   `error`)
 - `headers`, `user_agent`, `timeout`, `max_redirects`, `tls_verify`, `proxy`
 - `concurrency`, `chunk_size`, `enable_range`, `max_retries`, `resume_download`
+- `retry_base_delay_ms`, `retry_max_delay_ms` (`with_retry_backoff(base_ms, max_ms)`)
 - `rate_limit`, `per_connection_rate_limit`, `buffer_size`, `progress_interval`
 
 ## Filenames and templates
