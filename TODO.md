@@ -14,15 +14,7 @@
 
 ## 待办
 
-- [ ] **P3-1 文档、示例与支持矩阵同步**
-  - 每实现一项能力，更新 README.md / README_EN.md 的支持矩阵、`docs/CLI.md`、
-    `CHANGELOG.md`；保留“未实现/已知限制”的真实描述。
-  - 验收：文档中的字段状态与代码一致；`cargo test --doc` 编译通过。
-
-- [ ] **P3-2 测试夹具增强**
-  - 范围：慢流/分段响应、可断言 Range 头、错误注入、并发计数等本地 TCP
-    HTTP 夹具能力；测试保持完全离线。
-  - 验收：新功能测试无需真实网络或 sleep 猜测；全套件稳定通过。
+（当前没有未完成的待办条目；发布相关见下方暂缓项。）
 
 ## 暂缓 / 待确认
 
@@ -33,6 +25,26 @@
 - [!] **WASM / npm 发布**：本仓库没有 WASM/npm 包，不在当前范围。
 
 ## 已完成
+
+- [x] **P3-2 测试夹具增强**（GitHub #35）
+  - 证据：TestServer 记录全部已解析请求（`requests()`/`request_count()`），新增
+    共享 `parse_byte_range`/`ranged_response`（RFC 单 Range 206/416）并替换
+    集成/CLI 测试中的重复实现；新增 `max_concurrent_handlers()` 高水位。
+    新测试 `chunked_download_records_ranges_and_respects_concurrency` 断言
+    Range 探测存在、4 个 chunk range 覆盖完整文件、concurrency=2 时 handler
+    并发高水位恰为 2。仍有 `.with_stream_delay` 慢流与多线程连接能力。
+    WSL Rust 1.85.0：fmt、Clippy 通过；`cargo test --all-features --locked` 79 passed
+    （34 lib + 7 bin + 6 CLI + 30 集成 + 2 doctest）；lib-only feature 测试通过。
+
+- [x] **P3-1 文档、示例与支持矩阵同步**（GitHub #34）
+  - 证据：README 中英文支持矩阵把并发改为“资源+分块共享 HTTP 请求上限”，
+    新增 Known limitations / 已知限制与 Examples / 示例列表；新增
+    `examples/options.rs`（分块/续传/限速/退避）并加入 README；更新
+    docs/maintenance-2026-12-revival.md 的 2026-12-20 follow-up 记录与
+    docs/release-readiness.md 的发布暂缓状态说明；CHANGELOG 修正过时的探测
+    GET 限制并增加 Docs/Tests 条目。WSL：`cargo test --doc --all-features
+    --locked` 通过（2 doctests）；`cargo check --examples --all-features` 通过；
+    fmt、Clippy、全量测试 79 passed、lib-only 测试通过。
 
 - [x] **P2-4 CLI 使用体验与功能完善**（GitHub #32）
   - 证据：新增 `--resume`、`--no-range`、`--chunk-size`、`--rate-limit`、

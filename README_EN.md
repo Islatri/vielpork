@@ -13,7 +13,7 @@ code actually does, including the parts that are not implemented yet.
 | --- | --- |
 | Library (`lib` feature) | Supported. Compiles without `clap` or `indicatif`. |
 | CLI binary `vielpork-cli` (`cli` feature, enabled by default) | Supported. |
-| Concurrent downloads | Supported across resources. `DownloadOptions::concurrency` bounds how many resources are processed at once. |
+| Concurrent downloads | Supported across resources and chunks. `DownloadOptions::concurrency` bounds simultaneous resources and the shared HTTP request limit (metadata/body requests, Range probes and chunk workers). |
 | Chunked / range-parallel download of one file | Supported when `enable_range = true` (default), the size is known, and the server honours a one-byte Range probe: the file is split into Range chunks using `chunk_size` (or auto: total ≥ 2 MiB, chunk = clamp(total / (2 × concurrency), 256 KiB..= 8 MiB)). `concurrency` bounds simultaneous requests; chunks are written at offsets of `<name>.part` and renamed on success. Servers that ignore Range, unknown lengths, `chunk_size >= total`, or partial-file resume fall back to the single-stream path. |
 | Resume | Requires `enable_range = true` and `resume_download = true`. Sends `Range: bytes=N-`, appends only when the server returns `206` with a matching `Content-Range`; a `200` reply restarts from byte zero and truncates the old file. |
 | Unknown `Content-Length` | Supported. `total_bytes` is reported as `0` and the final size is the number of bytes actually received. |
@@ -28,6 +28,21 @@ Fresh single-stream downloads use the metadata `GET` response itself as the
 body (one request). Resume and Range-fallback paths issue a second `GET` when
 needed. Range-parallel downloads make a one-byte Range probe
 (`Range: bytes=0-0`) and then one `GET` per chunk. `HEAD` is not used.
+
+## Known limitations
+
+- Range-parallel downloads are not resumable mid-file: an interrupted chunked
+  transfer restarts from scratch and its `.part` file is removed on failure.
+  A partially existing target file still resumes through the single-stream
+  Range path.
+- Range support costs an extra one-byte probe request. A very large network
+  chunk can briefly exceed `rate_limit` because pacing happens between chunks.
+- Pause handling is checked when a chunk arrives; stop/cancel are additionally
+  polled every 100 ms. `stop()` leaves active tasks `Paused` so a checkpoint
+  can resume; `cancel_task()` marks a task `Canceled`, which `start()` skips.
+- `OperationType::ChangeConcurrency` and `SetRateLimit` are reserved report
+  variants and are not emitted by the built-in downloader.
+- WASM bindings are not present in this repository.
 
 ## Installation
 
@@ -123,6 +138,16 @@ components are rejected.
 Implement `ProgressReporter`, `ResultReporter`, and `ResourceResolver` from
 `vielpork::base::traits` for custom behaviour. The built-in `UrlResolver`
 supports `DownloadResource::Url` and `DownloadResource::Resolved`.
+
+## Examples
+
+- `examples/boardcast_mpsc.rs` — subscribe to `ProgressEvent`s and pause/resume/stop.
+- `examples/tui.rs` — `TuiReporter` progress bars (requires the `cli` feature).
+- `examples/options.rs` — chunked Range downloads, resume, rate limits and retry
+  backoff configuration.
+
+Run one with `cargo run --example options` (replace the placeholder URL with
+the resource you want to download).
 
 ## Persistent state and resume
 

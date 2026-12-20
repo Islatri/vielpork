@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -81,10 +81,54 @@ impl HttpResponse {
     }
 }
 
+/// Parse a `Range: bytes=start-end` header against a known body length.
+pub fn parse_byte_range(value: &str, total: usize) -> Option<(usize, usize)> {
+    let spec = value.strip_prefix("bytes=")?;
+    let (start, end) = spec.split_once('-')?;
+    let start: usize = start.parse().ok()?;
+    let end: usize = if end.is_empty() {
+        total.checked_sub(1)?
+    } else {
+        end.parse().ok()?
+    };
+    if start > end || end >= total {
+        return None;
+    }
+    Some((start, end))
+}
+
+/// Build a RFC 9110 single-range `206` response for `body`, or `416` when the
+/// range is malformed/outside the body.
+pub fn ranged_response(body: &[u8], range: &str) -> HttpResponse {
+    match parse_byte_range(range, body.len()) {
+        Some((start, end)) => HttpResponse::status(206, body[start..=end].to_vec()).header(
+            "Content-Range",
+            &format!("bytes {start}-{end}/{}", body.len()),
+        ),
+        None => HttpResponse::status(416, "range not satisfiable"),
+    }
+}
+
+struct ActiveHandlerGuard(Arc<AtomicUsize>);
+
+impl Drop for ActiveHandlerGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn enter_handler(active: &Arc<AtomicUsize>, max_active: &Arc<AtomicUsize>) -> ActiveHandlerGuard {
+    let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+    max_active.fetch_max(current, Ordering::SeqCst);
+    ActiveHandlerGuard(Arc::clone(active))
+}
+
 pub struct TestServer {
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
+    requests: Arc<Mutex<Vec<HttpRequest>>>,
+    max_concurrent_handlers: Arc<AtomicUsize>,
 }
 
 impl TestServer {
@@ -100,6 +144,12 @@ impl TestServer {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = Arc::clone(&stop);
         let handler = Arc::new(handler);
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let requests_thread = Arc::clone(&requests);
+        let active_handlers = Arc::new(AtomicUsize::new(0));
+        let max_concurrent_handlers = Arc::new(AtomicUsize::new(0));
+        let active_handlers_thread = Arc::clone(&active_handlers);
+        let max_handlers_thread = Arc::clone(&max_concurrent_handlers);
         let handle = thread::spawn(move || {
             while !stop_thread.load(Ordering::Relaxed) {
                 match listener.accept() {
@@ -108,13 +158,20 @@ impl TestServer {
                         // cannot block the metadata/body probes of the same or
                         // another download.
                         let connection_handler = Arc::clone(&handler);
+                        let requests = Arc::clone(&requests_thread);
+                        let active_handlers = Arc::clone(&active_handlers_thread);
+                        let max_active = Arc::clone(&max_handlers_thread);
                         thread::spawn(move || {
                             let mut stream = stream;
                             // On Windows accepted sockets can inherit the listener's
                             // non-blocking mode; force blocking reads for this connection.
                             let _ = stream.set_nonblocking(false);
                             if let Some(request) = read_request(&mut stream) {
-                                let response = connection_handler(&request);
+                                requests.lock().unwrap().push(request.clone());
+                                let response = {
+                                    let _guard = enter_handler(&active_handlers, &max_active);
+                                    connection_handler(&request)
+                                };
                                 let _ = write_response(&mut stream, &response);
                             }
                         });
@@ -133,11 +190,29 @@ impl TestServer {
             addr,
             stop,
             handle: Some(handle),
+            requests,
+            max_concurrent_handlers,
         }
     }
 
     pub fn url(&self, path: &str) -> String {
         format!("http://{}{}", self.addr, path)
+    }
+
+    /// Every request parsed so far, in arrival order.
+    pub fn requests(&self) -> Vec<HttpRequest> {
+        self.requests.lock().unwrap().clone()
+    }
+
+    /// Number of requests received so far (including those not yet answered).
+    pub fn request_count(&self) -> usize {
+        self.requests.lock().unwrap().len()
+    }
+
+    /// High-water mark of handler calls running at the same time. Useful for
+    /// asserting that a downloader respects its concurrency limit.
+    pub fn max_concurrent_handlers(&self) -> usize {
+        self.max_concurrent_handlers.load(Ordering::SeqCst)
     }
 }
 
