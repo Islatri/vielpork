@@ -1,5 +1,11 @@
 # Release readiness audit — 2026-12-19
 
+> Status note (2026-12-20): the maintainer deferred the next release while
+> feature work continues (see `TODO.md`). This page remains the 2026-12-19
+> audit snapshot; the blockers below (next version choice, crates.io Trusted
+> Publisher settings, a fresh dry-run for the chosen version) are still open,
+> and no new version/tag/release has been created by the later feature pass.
+
 Scope: a **crates.io-only** release of `vielpork` (library + `vielpork-cli`
 binary). There is no npm package or WASM target, so no npm Trusted Publishing,
 provenance, wasm-pack, or npm tarball work applies.

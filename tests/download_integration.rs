@@ -4,7 +4,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use common::{HttpResponse, RecordedEvent, TempDir, TestReporter, TestServer};
+use common::{
+    HttpResponse, RecordedEvent, TempDir, TestReporter, TestServer, parse_byte_range,
+    ranged_response,
+};
 use vielpork::base::algorithms::generate_task_id;
 use vielpork::base::enums::{DownloadResource, DownloadResult, DownloaderState, TaskState};
 use vielpork::base::structs::DownloadOptions;
@@ -451,31 +454,6 @@ async fn large_progress_interval_throttles_updates_and_still_emits_final_progres
         .collect();
     assert_eq!(updates.len(), 1, "expected only the final throttled update");
     assert_eq!(updates[0], (expected_task_id, body.len() as u64));
-}
-
-fn parse_byte_range(value: &str, total: usize) -> Option<(usize, usize)> {
-    let spec = value.strip_prefix("bytes=")?;
-    let (start, end) = spec.split_once('-')?;
-    let start: usize = start.parse().ok()?;
-    let end: usize = if end.is_empty() {
-        total.checked_sub(1)?
-    } else {
-        end.parse().ok()?
-    };
-    if start > end || end >= total {
-        return None;
-    }
-    Some((start, end))
-}
-
-fn ranged_response(body: &[u8], range: &str) -> HttpResponse {
-    match parse_byte_range(range, body.len()) {
-        Some((start, end)) => HttpResponse::status(206, body[start..=end].to_vec()).header(
-            "Content-Range",
-            &format!("bytes {start}-{end}/{}", body.len()),
-        ),
-        None => HttpResponse::status(416, "range not satisfiable"),
-    }
 }
 
 #[tokio::test]
@@ -927,4 +905,58 @@ async fn task_queries_report_completed_and_downloading_states() {
     assert_eq!(tasks.len(), 1);
     assert_eq!(*tasks[0].state.read().await, TaskState::Completed);
     assert!(downloader.get_downloading_tasks().await.is_empty());
+}
+
+#[tokio::test]
+async fn chunked_download_records_ranges_and_respects_concurrency() {
+    let body = pattern_bytes(128 * 1024);
+    let server_body = body.clone();
+    let server = TestServer::start(move |request| match request.header("range") {
+        None => HttpResponse::ok(server_body.clone()),
+        Some("bytes=0-0") => ranged_response(&server_body, "bytes=0-0"),
+        Some(range) => {
+            std::thread::sleep(Duration::from_millis(30));
+            ranged_response(&server_body, range)
+        }
+    });
+    let dir = TempDir::new();
+    let reporter = TestReporter::new();
+    let mut options = options_in(&dir);
+    options.chunk_size = Some(32 * 1024);
+    options.concurrency = 2;
+    let downloader = downloader(options, &reporter);
+
+    let result = downloader
+        .download_multi(vec![DownloadResource::Url(server.url("/concurrency.bin"))])
+        .await;
+    assert!(result.is_ok(), "download failed: {:?}", result.err());
+    assert_eq!(std::fs::read(dir.join("concurrency.bin")).unwrap(), body);
+
+    let requests = server.requests();
+    assert_eq!(server.request_count(), requests.len());
+    let ranges: Vec<&str> = requests
+        .iter()
+        .filter_map(|request| request.header("range"))
+        .collect();
+    assert!(ranges.contains(&"bytes=0-0"));
+    let mut chunk_ranges: Vec<(usize, usize)> = ranges
+        .iter()
+        .filter(|range| **range != "bytes=0-0")
+        .map(|range| parse_byte_range(range, body.len()).expect("valid chunk range"))
+        .collect();
+    chunk_ranges.sort_unstable();
+    assert_eq!(
+        chunk_ranges,
+        vec![
+            (0, 32_767),
+            (32_768, 65_535),
+            (65_536, 98_303),
+            (98_304, 131_071)
+        ]
+    );
+    assert_eq!(
+        server.max_concurrent_handlers(),
+        2,
+        "chunk requests should run two at a time under concurrency=2"
+    );
 }

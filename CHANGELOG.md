@@ -141,6 +141,20 @@ the maintenance changes below; they are `Unreleased` until a maintainer tags one
   `scripts/release-*.mjs` / `scripts/trigger-release.mjs`, `RELEASING.md`, and
   `docs/release-readiness.md`.
 
+### Docs
+
+- Refreshed the README support matrix (shared concurrency limit, probe-response
+  reuse), added explicit known-limitations sections and example listings, and
+  added `examples/options.rs`. Recorded the 2026-12-20 follow-up status in the
+  maintenance and release-readiness snapshots without changing the deferred
+  release state.
+
+### Tests
+
+- Extended the shared offline TCP fixture with request recording, byte-range
+  response helpers and a concurrent-handler high-water mark; added a chunked
+  download test that asserts recorded Range coverage and `concurrency = 2`.
+
 ### Known limitations
 
 - Range-parallel downloads are not resumable mid-file: an interrupted chunked
@@ -149,7 +163,9 @@ the maintenance changes below; they are `Unreleased` until a maintainer tags one
   path.
 - `rate_limit` / `per_connection_rate_limit` are checked between network
   chunks, so a very large chunk can exceed the configured rate briefly.
-- Each resource issues a probe `GET` before the body `GET`.
+- Fresh single-stream downloads reuse the metadata response; resume,
+  Range-fallback and chunked paths may issue additional requests (chunked
+  downloads add a one-byte Range probe plus one GET per chunk).
 - There are no WASM bindings and no npm package; only crates.io is published.
 - `chrono 0.4.x` is reported as unmaintained by RustSec advisory
   `RUSTSEC-2026-0543`; there is no fixed release in the 0.4 line. Replacing

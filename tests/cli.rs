@@ -7,7 +7,7 @@ use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use common::{HttpResponse, TempDir, TestServer};
+use common::{HttpResponse, TempDir, TestServer, ranged_response};
 
 fn run_with_timeout(command: &mut Command) -> Output {
     let mut child = command
@@ -135,11 +135,8 @@ fn cli_resume_flag_appends_partial_file_using_range() {
         let range = request.header("range").map(str::to_string);
         seen.lock().unwrap().push(range.clone());
         match range.as_deref() {
-            Some("bytes=5-") => {
-                HttpResponse::status(206, " world").header("Content-Range", "bytes 5-10/11")
-            }
+            Some(range) => ranged_response(b"hello world", range),
             None => HttpResponse::ok("hello world"),
-            _ => HttpResponse::status(416, "unexpected range"),
         }
     });
     let dir = TempDir::new();
