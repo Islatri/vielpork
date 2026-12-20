@@ -7,6 +7,13 @@ the maintenance changes below; they are `Unreleased` until a maintainer tags one
 
 ## [Unreleased]
 
+### Added
+
+- CLI download flags aligned with the library: `--resume`, `--no-range`,
+  `--chunk-size`, `--rate-limit`, `--per-connection-rate-limit`,
+  `--retry-base-delay-ms` and `--retry-max-delay-ms`, available on both the
+  shorthand and `download` subcommand. `--resume` with `--no-range` is rejected.
+
 ### Changed
 
 - `Downloader::new` now returns `Result<Self>` instead of panicking, and builds
@@ -64,6 +71,9 @@ the maintenance changes below; they are `Unreleased` until a maintainer tags one
 
 ### Fixed
 
+- `vielpork-cli config get <unknown>` now exits with a non-zero status instead
+  of printing a notice and succeeding. CLI docs now state that `--timeout` also
+  sets the library connect/read-idle timeout.
 - Stop/cancel are now observed within about 100 ms even while the server is not
   sending chunks (single-stream and chunked workers); `stop()` no longer clears
   the task list, so its checkpoint remains and tasks are left `Paused` for
