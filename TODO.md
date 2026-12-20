@@ -14,11 +14,6 @@
 
 ## 待办
 
-- [ ] **P2-4 CLI 使用体验与功能完善**
-  - 范围：`config` 子命令、verbose/进度输出、超时与错误信息、`--help`、可能的
-    JSON/安静输出、配置路径与校验；与库新选项（限速/分块）对齐。
-  - 验收：CLI 子进程测试（成功/失败/超时/配置）通过；帮助文本与 README 一致。
-
 - [ ] **P3-1 文档、示例与支持矩阵同步**
   - 每实现一项能力，更新 README.md / README_EN.md 的支持矩阵、`docs/CLI.md`、
     `CHANGELOG.md`；保留“未实现/已知限制”的真实描述。
@@ -38,6 +33,17 @@
 - [!] **WASM / npm 发布**：本仓库没有 WASM/npm 包，不在当前范围。
 
 ## 已完成
+
+- [x] **P2-4 CLI 使用体验与功能完善**（GitHub #32）
+  - 证据：新增 `--resume`、`--no-range`、`--chunk-size`、`--rate-limit`、
+    `--per-connection-rate-limit`、`--retry-base-delay-ms`、`--retry-max-delay-ms`
+    （顶层与 `download` 子命令均可用）；`DownloadInput`/`DownloadConfig`
+    结构合并参数并映射到 `DownloadOptions`；拒绝 `--resume --no-range` 组合；
+    `config get` 未知 key 返回非零退出码；修正 docs/CLI.md 与 README 的 timeout
+    语义说明；新增 4 个 CLI 子进程测试（帮助列出新选项、--resume 发送 Range
+    并追加、未知 config key 非零、互斥参数在联网前报错）。
+    WSL Rust 1.85.0：fmt、Clippy 通过；`cargo test --all-features --locked` 78 passed
+    （34 lib + 7 bin + 6 CLI + 29 集成 + 2 doctest）。CHANGELOG 同步。
 
 - [x] **P2-3 任务/状态可观测性与 `update_options` 生效时机**（GitHub #30）
   - 证据：提取 `build_http_client`；`Downloader` 持有 `Arc<RwLock<reqwest::Client>>`；

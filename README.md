@@ -141,7 +141,10 @@ vielpork-cli config show|get <KEY>|set <KEY> <VALUE>|reset
 没有 scheme 的 URL 会自动补上 `https://`。命令行选项覆盖配置文件
 `vielpork/config.toml`（位置由 `dirs::config_dir()` 决定），可配置键为
 `download_dir`、`concurrency`、`timeout`、`max_retries`、`user_agent`。
-CLI 的 `--timeout`（默认 30 秒）限制整个下载操作，与库内单次请求超时是两回事。
+CLI 的 `--timeout`（默认 30 秒）限制整个下载操作，同一个值也用作库内单次请求的
+连接/读取超时。下载参数还包括 `--resume`、`--no-range`、`--chunk-size`、
+`--rate-limit`、`--per-connection-rate-limit`、`--retry-base-delay-ms` 与
+`--retry-max-delay-ms`（详见 `docs/CLI.md`）。下载失败或超时时退出码非零。
 下载失败或超时时进程返回非零退出码。
 
 ## 开发

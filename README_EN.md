@@ -153,8 +153,11 @@ A URL without a scheme gets `https://` prepended. Options override the config
 file `vielpork/config.toml` (location from `dirs::config_dir()`), whose keys are
 `download_dir`, `concurrency`, `timeout`, `max_retries`, and `user_agent`.
 The CLI `--timeout` (default 30 seconds) bounds the whole download operation;
-it is separate from the library's per-request timeout. The process exits with a
-non-zero status when a download fails or times out.
+the same value is also used as the library's per-request connect/read-idle
+timeout. Download flags also include `--resume`, `--no-range`, `--chunk-size`,
+`--rate-limit`, `--per-connection-rate-limit`, `--retry-base-delay-ms` and
+`--retry-max-delay-ms` (see `docs/CLI.md`). The process exits with a non-zero
+status when a download fails or times out.
 
 ## Development
 
