@@ -9,15 +9,49 @@ use vielpork::{
     resolvers::url::UrlResolver,
 };
 
-type DownloadConfig = (String, PathBuf, u32, u64, bool, Option<String>, u32);
+#[derive(Debug, Clone)]
+struct DownloadInput {
+    url: String,
+    save_dir: Option<PathBuf>,
+    concurrency: Option<u32>,
+    timeout: Option<u64>,
+    verbose: bool,
+    user_agent: Option<String>,
+    retries: Option<u32>,
+    resume: bool,
+    no_range: bool,
+    chunk_size: Option<u64>,
+    rate_limit: Option<u64>,
+    per_connection_rate_limit: Option<u64>,
+    retry_base_delay_ms: Option<u64>,
+    retry_max_delay_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+struct DownloadConfig {
+    url: String,
+    save_dir: PathBuf,
+    concurrency: u32,
+    timeout: u64,
+    verbose: bool,
+    user_agent: Option<String>,
+    retries: u32,
+    resume: bool,
+    enable_range: bool,
+    chunk_size: Option<u64>,
+    rate_limit: Option<u64>,
+    per_connection_rate_limit: Option<u64>,
+    retry_base_delay_ms: Option<u64>,
+    retry_max_delay_ms: Option<u64>,
+}
 
 #[derive(Parser, Debug)]
 #[command(
     name = "vielpork-cli",
     version = "0.1.3",
     author = "Hako Chest <zoneherobrine@gmail.com>",
-    about = "A high-performance multi-threaded HTTP downloader",
-    long_about = "vielpork is a high-performance multi-threaded HTTP downloader with extensible reporting and resolution strategies."
+    about = "A concurrent HTTP file downloader",
+    long_about = "vielpork is a concurrent HTTP file downloader with extensible reporting and resolution strategies."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -80,6 +114,67 @@ struct Cli {
         global = true
     )]
     retries: Option<u32>,
+
+    /// Resume a partial file using Range requests
+    #[arg(
+        long,
+        help = "Resume a partial file using Range requests (requires server Range support)",
+        global = true
+    )]
+    resume: bool,
+
+    /// Disable all Range requests
+    #[arg(
+        long,
+        help = "Disable Range requests (also disables resume and chunked downloads)",
+        global = true
+    )]
+    no_range: bool,
+
+    /// Chunk size for parallel Range downloads
+    #[arg(
+        long,
+        value_name = "BYTES",
+        help = "Range chunk size in bytes for parallel downloads (0 = automatic)",
+        global = true
+    )]
+    chunk_size: Option<u64>,
+
+    /// Global byte-per-second rate limit
+    #[arg(
+        long,
+        value_name = "BYTES_PER_SEC",
+        help = "Global byte-per-second rate limit (0 = unlimited)",
+        global = true
+    )]
+    rate_limit: Option<u64>,
+
+    /// Per-connection byte-per-second rate limit
+    #[arg(
+        long,
+        value_name = "BYTES_PER_SEC",
+        help = "Per-connection byte-per-second rate limit (0 = unlimited)",
+        global = true
+    )]
+    per_connection_rate_limit: Option<u64>,
+
+    /// Base delay for exponential retry backoff
+    #[arg(
+        long,
+        value_name = "MS",
+        help = "Base delay in milliseconds for exponential retry backoff",
+        global = true
+    )]
+    retry_base_delay_ms: Option<u64>,
+
+    /// Maximum delay for exponential retry backoff
+    #[arg(
+        long,
+        value_name = "MS",
+        help = "Maximum delay in milliseconds for exponential retry backoff",
+        global = true
+    )]
+    retry_max_delay_ms: Option<u64>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -138,6 +233,60 @@ enum Commands {
             help = "Maximum number of retries for failed downloads"
         )]
         retries: Option<u32>,
+
+        /// Resume a partial file using Range requests
+        #[arg(
+            long,
+            help = "Resume a partial file using Range requests (requires server Range support)"
+        )]
+        resume: bool,
+
+        /// Disable all Range requests
+        #[arg(
+            long,
+            help = "Disable Range requests (also disables resume and chunked downloads)"
+        )]
+        no_range: bool,
+
+        /// Chunk size for parallel Range downloads
+        #[arg(
+            long,
+            value_name = "BYTES",
+            help = "Range chunk size in bytes for parallel downloads (0 = automatic)"
+        )]
+        chunk_size: Option<u64>,
+
+        /// Global byte-per-second rate limit
+        #[arg(
+            long,
+            value_name = "BYTES_PER_SEC",
+            help = "Global byte-per-second rate limit (0 = unlimited)"
+        )]
+        rate_limit: Option<u64>,
+
+        /// Per-connection byte-per-second rate limit
+        #[arg(
+            long,
+            value_name = "BYTES_PER_SEC",
+            help = "Per-connection byte-per-second rate limit (0 = unlimited)"
+        )]
+        per_connection_rate_limit: Option<u64>,
+
+        /// Base delay for exponential retry backoff
+        #[arg(
+            long,
+            value_name = "MS",
+            help = "Base delay in milliseconds for exponential retry backoff"
+        )]
+        retry_base_delay_ms: Option<u64>,
+
+        /// Maximum delay for exponential retry backoff
+        #[arg(
+            long,
+            value_name = "MS",
+            help = "Maximum delay in milliseconds for exponential retry backoff"
+        )]
+        retry_max_delay_ms: Option<u64>,
     },
 
     /// Manage configuration
@@ -178,11 +327,10 @@ enum ConfigAction {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
 
-    // Handle commands
     match cli.command {
         Some(Commands::Config { action }) => {
             handle_config(action)?;
-            return Ok(());
+            Ok(())
         }
         Some(Commands::Download {
             url,
@@ -192,18 +340,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             verbose,
             user_agent,
             retries,
+            resume,
+            no_range,
+            chunk_size,
+            rate_limit,
+            per_connection_rate_limit,
+            retry_base_delay_ms,
+            retry_max_delay_ms,
         }) => {
-            let (url, save_dir, concurrency, timeout, verbose, user_agent, retries) =
-                merge_download_args(
-                    url,
-                    save_dir,
-                    concurrency,
-                    timeout,
-                    verbose,
-                    user_agent,
-                    retries,
-                )?;
-            perform_download(
+            let config = merge_download_args(DownloadInput {
                 url,
                 save_dir,
                 concurrency,
@@ -211,40 +356,42 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 verbose,
                 user_agent,
                 retries,
-            )
-            .await?;
-            return Ok(());
+                resume,
+                no_range,
+                chunk_size,
+                rate_limit,
+                per_connection_rate_limit,
+                retry_base_delay_ms,
+                retry_max_delay_ms,
+            })?;
+            perform_download(config).await
         }
         None => {
             // If no subcommand and URL is provided, treat it as a download
             if let Some(url) = cli.url {
-                let (url, save_dir, concurrency, timeout, verbose, user_agent, retries) =
-                    merge_download_args(
-                        url,
-                        cli.save_dir,
-                        cli.concurrency,
-                        cli.timeout,
-                        cli.verbose,
-                        cli.user_agent,
-                        cli.retries,
-                    )?;
-                perform_download(
+                let config = merge_download_args(DownloadInput {
                     url,
-                    save_dir,
-                    concurrency,
-                    timeout,
-                    verbose,
-                    user_agent,
-                    retries,
-                )
-                .await?;
-                return Ok(());
+                    save_dir: cli.save_dir,
+                    concurrency: cli.concurrency,
+                    timeout: cli.timeout,
+                    verbose: cli.verbose,
+                    user_agent: cli.user_agent,
+                    retries: cli.retries,
+                    resume: cli.resume,
+                    no_range: cli.no_range,
+                    chunk_size: cli.chunk_size,
+                    rate_limit: cli.rate_limit,
+                    per_connection_rate_limit: cli.per_connection_rate_limit,
+                    retry_base_delay_ms: cli.retry_base_delay_ms,
+                    retry_max_delay_ms: cli.retry_max_delay_ms,
+                })?;
+                perform_download(config).await
             } else {
                 // No command and no URL - show brief help
                 eprintln!("Usage: vielpork-cli <URL> [OPTIONS]");
                 eprintln!("       vielpork-cli <COMMAND> [OPTIONS]");
                 eprintln!("\nRun 'vielpork-cli --help' for more information");
-                return Ok(());
+                Ok(())
             }
         }
     }
@@ -260,7 +407,7 @@ fn handle_config(action: ConfigAction) -> Result<(), Box<dyn std::error::Error>>
             let config = ConfigManager::load()?;
             match ConfigManager::get(&config, &key) {
                 Some(value) => println!("{}: {}", key, value),
-                None => println!("❌ Unknown config key: {}", key),
+                None => return Err(format!("Unknown config key: {key}").into()),
             }
         }
         ConfigAction::Set { key, value } => {
@@ -292,25 +439,24 @@ fn normalize_url(url: &str) -> String {
     }
 }
 
-fn merge_download_args(
-    url: String,
-    save_dir_arg: Option<PathBuf>,
-    concurrency_arg: Option<u32>,
-    timeout_arg: Option<u64>,
-    verbose_arg: bool,
-    user_agent_arg: Option<String>,
-    retries_arg: Option<u32>,
-) -> Result<DownloadConfig, Box<dyn std::error::Error>> {
+fn merge_download_args(input: DownloadInput) -> Result<DownloadConfig, Box<dyn std::error::Error>> {
     let config = ConfigManager::load()?;
+    if input.no_range && input.resume {
+        return Err("--resume cannot be combined with --no-range"
+            .to_string()
+            .into());
+    }
 
     // Normalize URL - add https:// if protocol is missing
-    let normalized_url = normalize_url(&url);
+    let normalized_url = normalize_url(&input.url);
 
-    let save_dir = save_dir_arg.unwrap_or_else(|| PathBuf::from(&config.download_dir));
-    let concurrency = concurrency_arg.unwrap_or(config.concurrency);
-    let timeout = timeout_arg.unwrap_or(config.timeout);
-    let retries = retries_arg.unwrap_or(config.max_retries);
-    let user_agent = user_agent_arg.or(config.user_agent);
+    let save_dir = input
+        .save_dir
+        .unwrap_or_else(|| PathBuf::from(&config.download_dir));
+    let concurrency = input.concurrency.unwrap_or(config.concurrency);
+    let timeout = input.timeout.unwrap_or(config.timeout);
+    let retries = input.retries.unwrap_or(config.max_retries);
+    let user_agent = input.user_agent.or(config.user_agent);
 
     if concurrency == 0 {
         return Err("concurrency must be at least 1".to_string().into());
@@ -319,32 +465,64 @@ fn merge_download_args(
         return Err("timeout must be at least 1 second".to_string().into());
     }
 
-    Ok((
-        normalized_url,
+    Ok(DownloadConfig {
+        url: normalized_url,
         save_dir,
         concurrency,
         timeout,
-        verbose_arg,
+        verbose: input.verbose,
         user_agent,
         retries,
-    ))
+        resume: input.resume,
+        enable_range: !input.no_range,
+        chunk_size: input.chunk_size,
+        rate_limit: input.rate_limit,
+        per_connection_rate_limit: input.per_connection_rate_limit,
+        retry_base_delay_ms: input.retry_base_delay_ms,
+        retry_max_delay_ms: input.retry_max_delay_ms,
+    })
 }
 
-async fn perform_download(
-    url: String,
-    save_dir: PathBuf,
-    concurrency: u32,
-    timeout: u64,
-    verbose: bool,
-    user_agent: Option<String>,
-    retries: u32,
-) -> Result<(), Box<dyn std::error::Error>> {
+async fn perform_download(config: DownloadConfig) -> Result<(), Box<dyn std::error::Error>> {
+    let DownloadConfig {
+        url,
+        save_dir,
+        concurrency,
+        timeout,
+        verbose,
+        user_agent,
+        retries,
+        resume,
+        enable_range,
+        chunk_size,
+        rate_limit,
+        per_connection_rate_limit,
+        retry_base_delay_ms,
+        retry_max_delay_ms,
+    } = config;
     if verbose {
         println!("🚀 Starting vielpork downloader");
         println!("📥 URL: {}", url);
         println!("📁 Save directory: {}", save_dir.display());
         println!("🔄 Concurrency: {}", concurrency);
         println!("⏱️  Timeout: {}s", timeout);
+        println!(
+            "↪️  Resume: {}",
+            if resume { "enabled" } else { "disabled" }
+        );
+        println!(
+            "📏 Range: {}",
+            if enable_range { "enabled" } else { "disabled" }
+        );
+        if let Some(size) = chunk_size {
+            println!("🧩 Chunk size: {} bytes", size);
+        }
+        if let Some(limit) = rate_limit {
+            println!("🐢 Rate limit: {} bytes/s", limit);
+        }
+        if let Some(limit) = per_connection_rate_limit {
+            println!("🐢 Per-connection rate limit: {} bytes/s", limit);
+        }
         println!();
     }
 
@@ -352,14 +530,25 @@ async fn perform_download(
     tokio::fs::create_dir_all(&save_dir).await?;
 
     // Configure download options
-    let options = DownloadOptions {
+    let mut options = DownloadOptions {
         save_path: save_dir.to_string_lossy().to_string(),
         concurrency,
         timeout,
         max_retries: retries,
         user_agent,
+        resume_download: resume,
+        enable_range,
+        chunk_size,
+        rate_limit,
+        per_connection_rate_limit,
         ..Default::default()
     };
+    if let Some(base_ms) = retry_base_delay_ms {
+        options.retry_base_delay_ms = base_ms;
+    }
+    if let Some(max_ms) = retry_max_delay_ms {
+        options.retry_max_delay_ms = max_ms;
+    }
 
     // Initialize resolver and reporter
     let resolver = Box::new(UrlResolver::new());
