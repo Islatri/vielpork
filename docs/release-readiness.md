@@ -56,9 +56,10 @@ provenance, wasm-pack, or npm tarball work applies.
   policy still requires `master`. Adding a conventional branch protection rule
   is optional hardening.
 - Dependabot version-update PRs #12 (actions/checkout 5→7), #14 (dirs 5→7) and
-  #15 (toml 0.8→1.2) remain open for maintainer review; they are version bumps,
-  not open security alerts. PR #13 (rust-toolchain 1.85.0→1.120.0) was closed:
-  `@1.85.0` is the MSRV pin, not an outdated action version.
+  #15 (toml 0.8→1.2) were merged on 2026-12-23 after branch updates and green
+  CI including MSRV 1.85.0; `dirs` is now 7.0.0, `toml` 1.2.3 and CI uses
+  checkout v7. PR #13 (rust-toolchain 1.85.0→1.120.0) was closed: `@1.85.0`
+  is the MSRV pin, not an outdated action version.
 - `chrono 0.4.x` remains flagged unmaintained by RustSec; replacing it changes
   public API types and is a follow-up breaking change, not a release blocker
   for this maintenance release.

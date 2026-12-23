@@ -83,8 +83,10 @@ verified in WSL/Linux, including the 1.85 MSRV.
   rust-toolchain 1.85.0→1.120.0, #14 dirs 5→7, #15 toml 0.8→1.2). #13 was
   closed as invalid: `dtolnay/rust-toolchain@1.85.0` is the MSRV pin, not an
   outdated action version, and its MSRV job failed at setup. #12/#14/#15 were
-  left open for maintainer review after requesting a Dependabot rebase; they
-  are not security alerts.
+  initially left open for maintainer review; on 2026-12-23 they were updated
+  onto current master, passed CI including MSRV 1.85.0, and were merged
+  (#12 → `11c532e`, #14 → `1dcb9b3`, #15 → `93cb82d`). `actions/checkout` is
+  now v7 in CI, `dirs` 7.0.0 and `toml` 1.2.3.
 
 ## Compatibility changes
 
@@ -106,9 +108,9 @@ verified in WSL/Linux, including the 1.85 MSRV.
 > later feature pass summarized at the end of this document; see `TODO.md` and
 > `CHANGELOG.md` for the current state.
 
-1. **Optional version-update PRs** #12/#14/#15 remain open for maintainer
-   review; #13 was closed as invalid. They are dependency version bumps, not
-   open security alerts.
+1. **Version-update PRs resolved (2026-12-23)** — #12/#14/#15 were merged
+   after updating their branches and green CI including MSRV; #13 was closed
+   as invalid. They were dependency version bumps, not security alerts.
 2. OSV still reports the unmaintained `chrono` advisory
    (`RUSTSEC-2026-0543`, no fixed 0.4.x release); replacing chrono in the public
    API is a follow-up.

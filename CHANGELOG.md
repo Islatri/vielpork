@@ -41,6 +41,8 @@ the maintenance changes below; they are `Unreleased` until a maintainer tags one
   client, so changes to `user_agent`, `timeout`, proxy, headers or TLS settings
   apply to later downloads; an invalid configuration leaves the old options and
   client intact.
+- Merged the Dependabot version updates: `actions/checkout` v7 in CI, `dirs`
+  7.0.0 and `toml` 1.2.3; the full test suite and MSRV 1.85.0 job remain green.
 - `downloading.json` now carries `"version": 1`. Files without a `version` field
   are treated as legacy version `0`; newer versions are rejected.
 - `DownloadOptions::rate_limit` (shared by all tasks in one `download_multi`)
