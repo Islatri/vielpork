@@ -1,0 +1,244 @@
+name: Publish crate
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Stable SemVer already committed in Cargo.toml (for example 0.2.0)"
+        required: true
+        type: string
+      dry_run:
+        description: "Validate and package only; do not publish, tag, or create a GitHub Release"
+        required: true
+        default: true
+        type: boolean
+      release_commit:
+        description: "Optional full 40-character commit SHA to resume an interrupted release (must be an ancestor of master)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-release-${{ inputs.version }}
+  cancel-in-progress: false
+
+env:
+  RELEASE_VERSION: ${{ inputs.version }}
+  RELEASE_COMMIT: ${{ inputs.release_commit || github.sha }}
+  RELEASE_RECOVERY: ${{ inputs.release_commit != '' }}
+
+jobs:
+  preflight:
+    name: Validate release candidate
+    runs-on: ubuntu-latest
+    outputs:
+      crate_exists: ${{ steps.status.outputs.crate_exists }}
+      tag_exists: ${{ steps.status.outputs.tag_exists }}
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.release_commit || github.sha }}
+          fetch-depth: 0
+
+      - name: Require a manual dispatch from master
+        if: ${{ github.ref != 'refs/heads/master' }}
+        run: |
+          echo "::error::Publish releases only from master; dispatch this workflow with ref=master."
+          exit 1
+
+      - name: Validate optional release commit
+        if: ${{ inputs.release_commit != '' }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${RELEASE_COMMIT}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::release_commit must be a full 40-character lowercase commit SHA."
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "${RELEASE_COMMIT}" origin/master; then
+            echo "::error::release_commit ${RELEASE_COMMIT} is not an ancestor of origin/master."
+            exit 1
+          fi
+          test "$(git rev-parse HEAD)" = "${RELEASE_COMMIT}"
+          echo "Resuming release from ${RELEASE_COMMIT}."
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+
+      - name: Run release tooling tests
+        run: node --test scripts/release-tools.test.mjs
+
+      - name: Inspect requested version and registry state
+        id: status
+        run: node scripts/release-status.mjs "$RELEASE_VERSION" --preflight
+
+      - name: Verify Cargo package and CHANGELOG version
+        run: node scripts/verify-release.mjs "$RELEASE_VERSION"
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy on all targets and features
+        run: cargo clippy --all-targets --all-features --locked -- -D warnings
+
+      - name: Test all features
+        run: cargo test --all-features --locked
+
+      - name: Test library-only feature set
+        run: cargo test --no-default-features --features lib --locked
+
+      - name: Dry-run crate packaging
+        run: cargo publish --dry-run --locked
+
+      - name: Install MSRV toolchain
+        uses: dtolnay/rust-toolchain@1.85.0
+
+      - name: Check all targets and features on MSRV
+        run: cargo check --all-targets --all-features --locked
+
+      - name: Test on MSRV
+        run: cargo test --all-features --locked
+
+  publish:
+    name: Publish crate with crates.io OIDC
+    needs: preflight
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.release_commit || github.sha }}
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Recheck registry state before writing
+        id: status
+        run: node scripts/release-status.mjs "$RELEASE_VERSION"
+
+      - name: Authenticate to crates.io using OIDC
+        if: ${{ steps.status.outputs.crate_exists != 'true' }}
+        id: crates-auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
+      - name: Publish crate
+        if: ${{ steps.status.outputs.crate_exists != 'true' }}
+        run: cargo publish --locked
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.crates-auth.outputs.token }}
+
+      - name: Note existing crate version
+        if: ${{ steps.status.outputs.crate_exists == 'true' }}
+        run: echo "vielpork ${RELEASE_VERSION} already exists on crates.io; skipping publish."
+
+  finalize:
+    name: Tag and create GitHub Release
+    needs: [preflight, publish]
+    if: ${{ !cancelled() && !inputs.dry_run && needs.publish.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout sources and tags
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.release_commit || github.sha }}
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+
+      - name: Wait for crates.io to contain the version
+        run: |
+          set -euo pipefail
+          for attempt in $(seq 1 30); do
+            if node scripts/release-status.mjs "$RELEASE_VERSION" --require-published; then
+              echo "crates.io confirmed on attempt ${attempt}."
+              exit 0
+            fi
+            if [ "${attempt}" -lt 30 ]; then
+              echo "Registry propagation pending; retrying in 10 seconds..."
+              sleep 10
+            fi
+          done
+          exit 1
+
+      - name: Create annotated tag if absent via GitHub API
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TAG_TOKEN || secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="v${RELEASE_VERSION}"
+          ref_path="repos/${GITHUB_REPOSITORY}/git/ref/tags/${tag}"
+          if ref_json="$(gh api "${ref_path}" 2>/dev/null)"; then
+            object_type="$(jq -r '.object.type' <<<"${ref_json}")"
+            object_sha="$(jq -r '.object.sha' <<<"${ref_json}")"
+            if [ "${object_type}" = "tag" ]; then
+              tagged_commit="$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${object_sha}" --jq '.object.sha')"
+            elif [ "${object_type}" = "commit" ]; then
+              tagged_commit="${object_sha}"
+            else
+              echo "::error::Tag ${tag} has unsupported object type ${object_type}."
+              exit 1
+            fi
+            if [ "${tagged_commit}" != "${RELEASE_COMMIT}" ]; then
+              echo "::error::Tag ${tag} exists at ${tagged_commit}, not at ${RELEASE_COMMIT}."
+              exit 1
+            fi
+            echo "Tag ${tag} already points at this release commit."
+          else
+            tag_payload="$(jq -n \
+              --arg tag "${tag}" \
+              --arg message "Release ${tag}" \
+              --arg sha "${RELEASE_COMMIT}" \
+              '{tag: $tag, message: $message, object: $sha, type: "commit",
+                tagger: {name: "github-actions[bot]",
+                         email: "41898282+github-actions[bot]@users.noreply.github.com",
+                         date: (now | todateiso8601)}}')"
+            tag_object_sha="$(printf '%s' "${tag_payload}" \
+              | gh api "repos/${GITHUB_REPOSITORY}/git/tags" --input - --jq '.sha')"
+            ref_payload="$(jq -n \
+              --arg ref "refs/tags/${tag}" \
+              --arg sha "${tag_object_sha}" \
+              '{ref: $ref, sha: $sha}')"
+            printf '%s' "${ref_payload}" \
+              | gh api "repos/${GITHUB_REPOSITORY}/git/refs" --input - --jq '.ref'
+          fi
+
+      - name: Create GitHub Release with changelog notes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="v${RELEASE_VERSION}"
+          if gh release view "${tag}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            echo "GitHub Release ${tag} already exists."
+          else
+            notes="${RUNNER_TEMP}/release-notes.md"
+            node scripts/release-notes.mjs "$RELEASE_VERSION" "${notes}"
+            gh release create "${tag}" --repo "${GITHUB_REPOSITORY}" --verify-tag \
+              --title "${tag}" --notes-file "${notes}"
+          fi

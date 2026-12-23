@@ -4,10 +4,15 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DownloadProgress {
+    /// 已写入（或续传/分块已完成）的字节总数。
     pub bytes_downloaded: u64,
+    /// 预期总字节数；未知长度为 0（此时 `progress_percentage` 恒为 0）。
     pub total_bytes: u64,
+    /// 本次尝试开始以来的平均速率（字节/秒）；无法计算时为 0。
     pub rate: f64,
+    /// 预计剩余时间；已完成或无法估算时为 0。
     pub remaining_time: std::time::Duration,
+    /// 0..=100 的进度百分比；未知总量时为 0。
     pub progress_percentage: f64,
 }
 
@@ -54,27 +59,36 @@ pub struct DownloadOptions {
     // 并发控制
     /// 最大并发连接数
     pub concurrency: u32,
-    /// 预留：分块下载大小（尚未实现）
+    /// 分块并行下载的每块字节数。`None` 或 `0` 使用自动规则：已知大小不足
+    /// 2 MiB 时不分块；否则按并发数估算并限制在 256 KiB..=8 MiB。
+    /// 显式值不小于文件总大小时回退单流。
     pub chunk_size: Option<u64>,
-    /// 预留：是否启用范围请求（尚未实现；续传由 `resume_download` 控制）
+    /// 是否允许 Range 请求（并行分块与断点续传都需要）。`false` 时不发送任何
+    /// Range 请求，`resume_download` 也随之失效。
     pub enable_range: bool,
 
     // 流量控制
-    /// 预留：全局速率限制（字节/秒，尚未实现）
+    /// 全局速率限制（字节/秒）。同一次 `download_multi` 的所有任务共享；
+    /// `None` 或 `0` 表示不限速。
     pub rate_limit: Option<u64>,
-    /// 预留：每个连接的速率限制（字节/秒，尚未实现）
+    /// 每个连接的速率限制（字节/秒）。`None` 或 `0` 表示不限速。
     pub per_connection_rate_limit: Option<u64>,
 
     // 高级功能
     /// 失败后重试整个下载流程的最大次数
     pub max_retries: u32,
+    /// 重试退避的起始间隔（毫秒）；第 n 次重试等待 base × 2^(n-1)
+    pub retry_base_delay_ms: u64,
+    /// 单次重试退避的最大间隔（毫秒）
+    pub retry_max_delay_ms: u64,
     /// 代理设置（支持http/https/socks5）
     pub proxy: Option<String>,
     /// 是否启用断点续传
     pub resume_download: bool,
-    /// 预留：下载缓冲区大小（字节，尚未实现）
+    /// 下载写入的缓冲区大小（字节），最小按 1 处理。
     pub buffer_size: usize,
-    /// 预留：进度更新频率（毫秒，尚未实现）
+    /// 进度上报的最小间隔（毫秒）。`0` 表示每个 chunk 都上报；
+    /// 下载完成时总会补发一次最终进度。
     pub progress_interval: u64,
 }
 
@@ -95,6 +109,8 @@ impl Default for DownloadOptions {
             rate_limit: None,
             per_connection_rate_limit: None,
             max_retries: 3,
+            retry_base_delay_ms: 100,
+            retry_max_delay_ms: 5_000,
             proxy: None,
             resume_download: false,
             buffer_size: 8192,  // 8KB
@@ -146,6 +162,12 @@ impl DownloadOptions {
 
     pub fn with_resume_download(mut self, resume: bool) -> Self {
         self.resume_download = resume;
+        self
+    }
+
+    pub fn with_retry_backoff(mut self, base_ms: u64, max_ms: u64) -> Self {
+        self.retry_base_delay_ms = base_ms;
+        self.retry_max_delay_ms = max_ms;
         self
     }
 }
