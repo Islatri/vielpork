@@ -101,6 +101,11 @@ verified in WSL/Linux, including the 1.85 MSRV.
 
 ## Open items / follow-ups
 
+> Status note (2026-12-20): the list below is the original 2026-12-19
+> maintenance snapshot. Item 3's implementation gaps were addressed by the
+> later feature pass summarized at the end of this document; see `TODO.md` and
+> `CHANGELOG.md` for the current state.
+
 1. **Optional version-update PRs** #12/#14/#15 remain open for maintainer
    review; #13 was closed as invalid. They are dependency version bumps, not
    open security alerts.
@@ -116,3 +121,33 @@ verified in WSL/Linux, including the 1.85 MSRV.
 5. Windows native full-feature builds are blocked in this environment by the
    MSVC `c1.dll` D8050 error on `aws-lc-sys 0.48.0`; Linux/MSRV verification
    passed. CI uses `ubuntu-latest`.
+
+## Follow-up feature pass (2026-12-20)
+
+The maintainer deferred the next release and prioritized completing library
+and CLI behavior. Completed, tested batches (all merged with green CI and
+issues closed):
+
+- **#20** — `rate_limit`, `per_connection_rate_limit`, `buffer_size` and
+  `progress_interval` now take effect (PR #21).
+- **#22** — Range-parallel chunked downloads using `enable_range` /
+  `chunk_size`, with `.part` files and single-stream fallback (PR #23).
+- **#24** — responsive stop/cancel, resumable global-stop checkpoints and
+  lifecycle cleanup (PR #25).
+- **#26** — fresh single-stream downloads reuse the metadata GET response;
+  resume/Range-fallback paths still request a Range body when needed (PR #27).
+- **#28** — retry classification plus configurable exponential backoff
+  (PR #29).
+- **#30** — `update_options` rebuilds the HTTP client; task/progress semantics
+  documented (PR #31).
+- **#32** — CLI flags for resume/Range/chunk/rate/backoff, `config get` error
+  exit code, timeout documentation correction (PR #33).
+- **#34 / #35** — documentation/example/known-limitations sync and shared
+  offline fixture helpers (request recording, byte-range responses,
+  handler-concurrency high-water mark).
+
+At the end of this pass, the option fields previously described as reserved are
+implemented. Known remaining limitations (chunked transfers are not resumable
+mid-file, pause is checked on the next chunk, reserved `OperationType`
+variants, no WASM target) are listed in the README support matrix. Publishing
+remains deferred at `docs/release-readiness.md`.

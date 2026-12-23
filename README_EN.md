@@ -13,18 +13,36 @@ code actually does, including the parts that are not implemented yet.
 | --- | --- |
 | Library (`lib` feature) | Supported. Compiles without `clap` or `indicatif`. |
 | CLI binary `vielpork-cli` (`cli` feature, enabled by default) | Supported. |
-| Concurrent downloads | Supported across resources. `DownloadOptions::concurrency` bounds how many resources are processed at once. |
-| Chunked / range-parallel download of one file | **Not implemented.** Each resource is streamed sequentially as a single response body. |
-| Resume | Opt-in via `resume_download = true`. Sends `Range: bytes=N-`, appends only when the server returns `206` with a matching `Content-Range`; a `200` reply restarts from byte zero and truncates the old file. |
+| Concurrent downloads | Supported across resources and chunks. `DownloadOptions::concurrency` bounds simultaneous resources and the shared HTTP request limit (metadata/body requests, Range probes and chunk workers). |
+| Chunked / range-parallel download of one file | Supported when `enable_range = true` (default), the size is known, and the server honours a one-byte Range probe: the file is split into Range chunks using `chunk_size` (or auto: total ≥ 2 MiB, chunk = clamp(total / (2 × concurrency), 256 KiB..= 8 MiB)). `concurrency` bounds simultaneous requests; chunks are written at offsets of `<name>.part` and renamed on success. Servers that ignore Range, unknown lengths, `chunk_size >= total`, or partial-file resume fall back to the single-stream path. |
+| Resume | Requires `enable_range = true` and `resume_download = true`. Sends `Range: bytes=N-`, appends only when the server returns `206` with a matching `Content-Range`; a `200` reply restarts from byte zero and truncates the old file. |
 | Unknown `Content-Length` | Supported. `total_bytes` is reported as `0` and the final size is the number of bytes actually received. |
-| Retries | `max_retries` retries the whole download of a failed resource (fixed 100 ms delay between attempts). |
+| Retries | `max_retries` retries a failed resource only for retryable errors (HTTP 408/425/429/5xx, network/timeout/reset IO). Delays are `retry_base_delay_ms × 2^(attempt-1)` capped at `retry_max_delay_ms` (defaults 100 ms / 5000 ms); non-retryable errors fail immediately. |
 | Request timeouts | `timeout` sets the HTTP client's connect and read-idle timeout in seconds (`0` disables it). |
-| `chunk_size`, `enable_range`, `rate_limit`, `per_connection_rate_limit`, `buffer_size`, `progress_interval` | Fields exist for forward compatibility but are **not implemented**. |
+| Rate limits | `rate_limit` caps the total byte rate shared by one `download_multi` call; `per_connection_rate_limit` caps each stream. `None` or `0` means unlimited. |
+| Buffer and progress tuning | `buffer_size` is the write-buffer capacity in bytes (minimum 1); `progress_interval` throttles `update_progress` calls in milliseconds (`0` = every chunk). A final progress update is always emitted. |
 | WASM bindings / `wasm32` target | Not present in this repository. |
 | Tests | Offline; the integration tests use a local TCP HTTP fixture and do not call external services. |
 
-Each resource currently makes a metadata probe `GET` (its response body is
-dropped) and then a second `GET` for the actual body. `HEAD` is not used.
+Fresh single-stream downloads use the metadata `GET` response itself as the
+body (one request). Resume and Range-fallback paths issue a second `GET` when
+needed. Range-parallel downloads make a one-byte Range probe
+(`Range: bytes=0-0`) and then one `GET` per chunk. `HEAD` is not used.
+
+## Known limitations
+
+- Range-parallel downloads are not resumable mid-file: an interrupted chunked
+  transfer restarts from scratch and its `.part` file is removed on failure.
+  A partially existing target file still resumes through the single-stream
+  Range path.
+- Range support costs an extra one-byte probe request. A very large network
+  chunk can briefly exceed `rate_limit` because pacing happens between chunks.
+- Pause handling is checked when a chunk arrives; stop/cancel are additionally
+  polled every 100 ms. `stop()` leaves active tasks `Paused` so a checkpoint
+  can resume; `cancel_task()` marks a task `Canceled`, which `start()` skips.
+- `OperationType::ChangeConcurrency` and `SetRateLimit` are reserved report
+  variants and are not emitted by the built-in downloader.
+- WASM bindings are not present in this repository.
 
 ## Installation
 
@@ -82,9 +100,14 @@ The following fields are wired into the HTTP client or download loop:
   `by_type` / `by_domain` / `custom`; `conflict`: `overwrite` / `rename` /
   `error`)
 - `headers`, `user_agent`, `timeout`, `max_redirects`, `tls_verify`, `proxy`
-- `concurrency`, `max_retries`, `resume_download`
+- `concurrency`, `chunk_size`, `enable_range`, `max_retries`, `resume_download`
+- `retry_base_delay_ms`, `retry_max_delay_ms` (`with_retry_backoff(base_ms, max_ms)`)
+- `rate_limit`, `per_connection_rate_limit`, `buffer_size`, `progress_interval`
 
-The remaining fields are reserved: see the support matrix above.
+`Downloader::update_options(options)` returns `Result<Self>`: it rebuilds the
+HTTP client and replaces stored options for subsequent `download_multi` calls
+(each task snapshots the client when it starts). Invalid configuration returns
+an error and leaves the previous options and client unchanged.
 
 ## Filenames and templates
 
@@ -116,6 +139,16 @@ Implement `ProgressReporter`, `ResultReporter`, and `ResourceResolver` from
 `vielpork::base::traits` for custom behaviour. The built-in `UrlResolver`
 supports `DownloadResource::Url` and `DownloadResource::Resolved`.
 
+## Examples
+
+- `examples/boardcast_mpsc.rs` — subscribe to `ProgressEvent`s and pause/resume/stop.
+- `examples/tui.rs` — `TuiReporter` progress bars (requires the `cli` feature).
+- `examples/options.rs` — chunked Range downloads, resume, rate limits and retry
+  backoff configuration.
+
+Run one with `cargo run --example options` (replace the placeholder URL with
+the resource you want to download).
+
 ## Persistent state and resume
 
 `start()` reads `downloading.json` from `save_path` when it exists and skips
@@ -124,10 +157,14 @@ to `downloading.json` (format version `1`; files without a `version` field are
 accepted as legacy version `0`, newer versions are rejected). Checkpoints are
 written atomically (temporary file plus rename) and removed after a fully
 successful `download_multi()` run. When any resource fails after its retries,
-the checkpoint file is kept and `download_multi()` returns an error.
+or the run is interrupted by a global stop / canceled task, the checkpoint file
+is kept and `download_multi()` returns an error.
 
 Pause/resume (`Downloader::pause`, `resume`, and the per-task `pause_task`,
-`resume_task`, `cancel_task`) is checked between streamed chunks.
+`resume_task`, `cancel_task`) is checked between streamed chunks, and
+stop/cancel are also observed while waiting for the next chunk (100 ms polling).
+A global stop leaves active tasks `Paused` so the checkpoint stays resumable;
+an explicit `cancel_task` records `Canceled` and is skipped by the next `start()`.
 
 ## CLI
 
@@ -141,8 +178,11 @@ A URL without a scheme gets `https://` prepended. Options override the config
 file `vielpork/config.toml` (location from `dirs::config_dir()`), whose keys are
 `download_dir`, `concurrency`, `timeout`, `max_retries`, and `user_agent`.
 The CLI `--timeout` (default 30 seconds) bounds the whole download operation;
-it is separate from the library's per-request timeout. The process exits with a
-non-zero status when a download fails or times out.
+the same value is also used as the library's per-request connect/read-idle
+timeout. Download flags also include `--resume`, `--no-range`, `--chunk-size`,
+`--rate-limit`, `--per-connection-rate-limit`, `--retry-base-delay-ms` and
+`--retry-max-delay-ms` (see `docs/CLI.md`). The process exits with a non-zero
+status when a download fails or times out.
 
 ## Development
 

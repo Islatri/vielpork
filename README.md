@@ -12,18 +12,33 @@ Vielpork 是一个小型的 Rust HTTP 文件下载库与命令行工具，提供
 | --- | --- |
 | 库（`lib` feature） | 支持；不依赖 `clap`、`indicatif` 即可编译。 |
 | CLI 二进制 `vielpork-cli`（`cli` feature，默认开启） | 支持。 |
-| 并发下载 | 支持在多个资源之间并发。`DownloadOptions::concurrency` 限制同时在处理的资源数量。 |
-| 单文件分块 / 多连接 Range 下载 | **未实现。** 每个资源以单个响应体顺序流式写入。 |
-| 断点续传 | 通过 `resume_download = true` 显式开启。发送 `Range: bytes=N-`，只有服务器返回 `206` 且 `Content-Range` 与请求偏移一致时才追加；若返回 `200`，则从字节 0 重新开始并截断旧文件。 |
+| 并发下载 | 支持资源与分块并发。`DownloadOptions::concurrency` 限制同时处理的资源数量，以及共享的 HTTP 请求并发上限（元数据/正文请求、Range 探测与分块 worker）。 |
+| 单文件分块 / 多连接 Range 下载 | 在已知文件大小且服务器支持 Range 时启用：`enable_range = true` 且单字节 Range 探测成功时，按 `chunk_size`（或自动：总大小 ≥ 2 MiB 时 `chunk = clamp(total / (2 × concurrency), 256 KiB..= 8 MiB)`）切块并发请求；`concurrency` 限制同时请求数；各块写到 `<name>.part` 的对应偏移，全部成功后改名。服务器忽略 Range、未知长度、`chunk_size >= total` 或存在待续传的部分文件时回退单流。 |
+| 断点续传 | 需要 `enable_range = true` 且 `resume_download = true`。发送 `Range: bytes=N-`，只有服务器返回 `206` 且 `Content-Range` 与请求偏移一致时才追加；若返回 `200`，则从字节 0 重新开始并截断旧文件。 |
 | 未知 `Content-Length` | 支持。`total_bytes` 报告为 `0`，最终大小取实际收到的字节数。 |
-| 重试 | `max_retries` 对失败的资源重试整个下载流程（两次尝试之间固定等待 100 ms）。 |
+| 重试 | `max_retries` 只对可重试错误重试整个下载（HTTP 408/425/429/5xx、网络/超时/连接重置类 IO）；延迟为 `retry_base_delay_ms × 2^(attempt-1)`，上限 `retry_max_delay_ms`（默认 100 ms / 5000 ms），不可重试错误立即失败。 |
 | 请求超时 | `timeout` 设置 HTTP 客户端的连接超时和读取空闲超时（秒，`0` 表示禁用）。 |
-| `chunk_size`、`enable_range`、`rate_limit`、`per_connection_rate_limit`、`buffer_size`、`progress_interval` | 字段为向前兼容而保留，**尚未实现**。 |
+| 限速 | `rate_limit` 限制一次 `download_multi` 内所有任务共享的总字节速率；`per_connection_rate_limit` 限制单个连接。`None` 或 `0` 表示不限速。 |
+| 缓冲与进度 | `buffer_size` 是文件写缓冲区字节数（最小 1）；`progress_interval` 是 `update_progress` 上报的最小间隔毫秒数（`0` 表示每个 chunk 都上报）。完成时总会补发一次最终进度。 |
 | WASM 绑定 / `wasm32` 目标 | 本仓库不包含。 |
 | 测试 | 离线；集成测试使用本地 TCP HTTP 夹具，不访问外部服务。 |
 
-目前每个资源会先发起一次用于探测元数据的 `GET`（响应体被丢弃），然后再发起
-第二次 `GET` 获取正文；没有使用 `HEAD`。
+全新的单流下载直接把探测元数据的 `GET` 响应当作正文（只发一次请求）；续传与
+Range 回退路径在需要时再发第二次 `GET`。分块下载先发一次单字节 Range 探测
+（`Range: bytes=0-0`），然后每块一次 `GET`。没有使用 `HEAD`。
+
+## 已知限制
+
+- 分块 Range 下载不支持中途断点续传：分块传输中断后需要重新开始，失败时会
+  删除 `.part` 文件。已存在的部分目标文件仍通过单流 Range 路径续传。
+- Range 支持探测会多一次单字节请求。限速在网络 chunk 之间生效，因此单个很大的
+  chunk 可能短暂超过 `rate_limit`。
+- 暂停在网络 chunk 到来时生效；停止/取消额外每 100 ms 轮询一次。`stop()` 把
+  运行中任务留在 `Paused` 以便检查点续传；`cancel_task()` 标记为 `Canceled`，
+  下次 `start()` 会跳过。
+- `OperationType::ChangeConcurrency`、`SetRateLimit` 是预留的报告类型，内置
+  下载器目前不会发出。
+- 本仓库不包含 WASM 绑定。
 
 ## 安装
 
@@ -80,9 +95,13 @@ async fn main() -> Result<()> {
   `by_type` / `by_domain` / `custom`；`conflict`：`overwrite` / `rename` /
   `error`）
 - `headers`、`user_agent`、`timeout`、`max_redirects`、`tls_verify`、`proxy`
-- `concurrency`、`max_retries`、`resume_download`
+- `concurrency`、`chunk_size`、`enable_range`、`max_retries`、`resume_download`
+- `retry_base_delay_ms`、`retry_max_delay_ms`（`with_retry_backoff(base_ms, max_ms)`）
+- `rate_limit`、`per_connection_rate_limit`、`buffer_size`、`progress_interval`
 
-其余字段为预留项，见上方支持矩阵。
+`Downloader::update_options(options)` 返回 `Result<Self>`：会重建 HTTP client
+并替换后续 `download_multi` 使用的 options（任务启动时对 client 做快照，飞行中的
+任务不被强制改变）；无效配置返回错误且保留原 options/client。
 
 ## 文件名与模板
 
@@ -110,16 +129,27 @@ URL 路径最后一段（percent-decode 后），最后回退到随机 UUID。�
 `ResultReporter` 与 `ResourceResolver`。内置 `UrlResolver` 支持
 `DownloadResource::Url` 和 `DownloadResource::Resolved`。
 
+## 示例
+
+- `examples/boardcast_mpsc.rs` — 订阅 `ProgressEvent`，演示暂停/恢复/停止。
+- `examples/tui.rs` — `TuiReporter` 进度条（需要 `cli` feature）。
+- `examples/options.rs` — 分块 Range 下载、续传、限速与重试退避配置。
+
+运行例如 `cargo run --example options`（请把占位 URL 换成实际资源）。
+
 ## 持久化状态与续传
 
 存在时，`start()` 会读取 `save_path` 下的 `downloading.json`，并跳过记录状态为
 `Completed` 或 `Canceled` 的 URL。检查点写入 `downloading.json`（格式版本 `1`；
 没有 `version` 字段的旧文件按版本 `0` 接受，更高版本会被拒绝）。写入采用
 「临时文件 + rename」的原子方式；`download_multi()` 全部成功后删除检查点。若某个
-资源在重试后仍失败，检查点会保留，`download_multi()` 返回错误。
+资源在重试后仍失败，或被全局停止 / 单任务取消中断，检查点会保留，
+`download_multi()` 返回错误。
 
 暂停/恢复（`Downloader::pause`、`resume` 以及单任务的 `pause_task`、
-`resume_task`、`cancel_task`）在流式读取的数据块之间检查。
+`resume_task`、`cancel_task`）在流式读取的数据块之间检查；等待下一个数据块时
+也会通过 100ms 轮询观察停止/取消状态。全局停止把运行中任务留在可恢复的
+`Paused`，检查点保留；显式 `cancel_task` 记录 `Canceled`，下次 `start()` 会跳过。
 
 ## CLI
 
@@ -132,8 +162,10 @@ vielpork-cli config show|get <KEY>|set <KEY> <VALUE>|reset
 没有 scheme 的 URL 会自动补上 `https://`。命令行选项覆盖配置文件
 `vielpork/config.toml`（位置由 `dirs::config_dir()` 决定），可配置键为
 `download_dir`、`concurrency`、`timeout`、`max_retries`、`user_agent`。
-CLI 的 `--timeout`（默认 30 秒）限制整个下载操作，与库内单次请求超时是两回事。
-下载失败或超时时进程返回非零退出码。
+CLI 的 `--timeout`（默认 30 秒）限制整个下载操作，同一个值也用作库内单次请求的
+连接/读取超时。下载参数还包括 `--resume`、`--no-range`、`--chunk-size`、
+`--rate-limit`、`--per-connection-rate-limit`、`--retry-base-delay-ms` 与
+`--retry-max-delay-ms`（详见 `docs/CLI.md`）。下载失败或超时时退出码非零。
 
 ## 开发
 

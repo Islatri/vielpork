@@ -7,6 +7,13 @@ the maintenance changes below; they are `Unreleased` until a maintainer tags one
 
 ## [Unreleased]
 
+### Added
+
+- CLI download flags aligned with the library: `--resume`, `--no-range`,
+  `--chunk-size`, `--rate-limit`, `--per-connection-rate-limit`,
+  `--retry-base-delay-ms` and `--retry-max-delay-ms`, available on both the
+  shorthand and `download` subcommand. `--resume` with `--no-range` is rejected.
+
 ### Changed
 
 - `Downloader::new` now returns `Result<Self>` instead of panicking, and builds
@@ -21,8 +28,34 @@ the maintenance changes below; they are `Unreleased` until a maintainer tags one
 - The CLI default timeout is now 30 seconds (matching the README and
   `DownloadOptions::default`); `config set` rejects a zero concurrency/timeout.
 - The CLI returns a non-zero exit code when a download fails or times out.
+- Fresh single-stream downloads now reuse the initial metadata `GET` response as
+  the body instead of issuing a second `GET`; resume/Range-fallback paths still
+  request the body again when they need a Range offset.
+- Retries now distinguish retryable errors (transient HTTP 408/425/429/5xx,
+  network/timeout/reset I/O) from permanent ones (e.g. 404, config or parse
+  errors) and use configurable exponential backoff
+  (`retry_base_delay_ms`, `retry_max_delay_ms`, `with_retry_backoff`; default
+  100 ms → 5000 ms cap). A downloaded-size mismatch now returns a retryable
+  error so `max_retries` actually applies.
+- `Downloader::update_options` now returns `Result<Self>` and rebuilds the HTTP
+  client, so changes to `user_agent`, `timeout`, proxy, headers or TLS settings
+  apply to later downloads; an invalid configuration leaves the old options and
+  client intact.
 - `downloading.json` now carries `"version": 1`. Files without a `version` field
   are treated as legacy version `0`; newer versions are rejected.
+- `DownloadOptions::rate_limit` (shared by all tasks in one `download_multi`)
+  and `per_connection_rate_limit` now pace reads; `buffer_size` controls the
+  file write buffer (minimum 1); `progress_interval` throttles progress
+  updates (0 = every chunk) and a final update is always emitted.
+- `enable_range` and `chunk_size` now drive Range-parallel downloads. A
+  known-length file whose server honours a one-byte `Range: bytes=0-0` probe is
+  split into concurrent Range requests (`chunk_size`, or auto for totals ≥ 2
+  MiB: `clamp(total / (2 × concurrency), 256 KiB..= 8 MiB)`), written at
+  offsets of `<name>.part`, validated, and atomically renamed on success.
+  `enable_range = false` sends no Range requests (and disables `resume_download`);
+  servers ignoring Range, unknown lengths, `chunk_size >= total`, and partial
+  file resumes fall back to the single-stream path. `concurrency` now bounds
+  simultaneous HTTP requests shared by resources and chunks.
 - Refreshed `Cargo.lock` to the highest crate versions the declared Rust 1.85
   MSRV accepts: `reqwest 0.13.5`, `tokio 1.54.2`, `rustls 0.23.49`,
   `rustls-webpki 0.103.17`, `aws-lc-rs 1.20.0`, `aws-lc-sys 0.48.0`,
@@ -38,6 +71,15 @@ the maintenance changes below; they are `Unreleased` until a maintainer tags one
 
 ### Fixed
 
+- `vielpork-cli config get <unknown>` now exits with a non-zero status instead
+  of printing a notice and succeeding. CLI docs now state that `--timeout` also
+  sets the library connect/read-idle timeout.
+- Stop/cancel are now observed within about 100 ms even while the server is not
+  sending chunks (single-stream and chunked workers); `stop()` no longer clears
+  the task list, so its checkpoint remains and tasks are left `Paused` for
+  resumption. An interrupted run keeps the checkpoint, returns an error and no
+  longer reports "All Tasks Completed". Unused cancellation-token/handle fields
+  were removed.
 - A streamed response without `Content-Length` was treated as a zero-byte file
   and reported as an immediate success; unknown lengths now download the body
   and report the actual received size.
@@ -99,12 +141,31 @@ the maintenance changes below; they are `Unreleased` until a maintainer tags one
   `scripts/release-*.mjs` / `scripts/trigger-release.mjs`, `RELEASING.md`, and
   `docs/release-readiness.md`.
 
+### Docs
+
+- Refreshed the README support matrix (shared concurrency limit, probe-response
+  reuse), added explicit known-limitations sections and example listings, and
+  added `examples/options.rs`. Recorded the 2026-12-20 follow-up status in the
+  maintenance and release-readiness snapshots without changing the deferred
+  release state.
+
+### Tests
+
+- Extended the shared offline TCP fixture with request recording, byte-range
+  response helpers and a concurrent-handler high-water mark; added a chunked
+  download test that asserts recorded Range coverage and `concurrency = 2`.
+
 ### Known limitations
 
-- A single resource is still streamed sequentially; `chunk_size`, `enable_range`,
-  `rate_limit`, `per_connection_rate_limit`, `buffer_size` and
-  `progress_interval` are reserved and not implemented.
-- Each resource issues a probe `GET` before the body `GET`.
+- Range-parallel downloads are not resumable mid-file: an interrupted chunked
+  download restarts from scratch, and Range support costs one extra one-byte
+  probe request. A partially existing file resumes through the single-stream
+  path.
+- `rate_limit` / `per_connection_rate_limit` are checked between network
+  chunks, so a very large chunk can exceed the configured rate briefly.
+- Fresh single-stream downloads reuse the metadata response; resume,
+  Range-fallback and chunked paths may issue additional requests (chunked
+  downloads add a one-byte Range probe plus one GET per chunk).
 - There are no WASM bindings and no npm package; only crates.io is published.
 - `chrono 0.4.x` is reported as unmaintained by RustSec advisory
   `RUSTSEC-2026-0543`; there is no fixed release in the 0.4 line. Replacing

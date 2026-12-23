@@ -2,7 +2,6 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::{Mutex, RwLock};
-use tokio::task::JoinHandle;
 
 use crate::base::enums::TaskState;
 use crate::base::structs::DownloadProgress;
@@ -63,8 +62,6 @@ pub struct TaskStateRecord {
 pub struct DownloadTask {
     pub id: u32,
     pub url: String,
-    handle: Arc<Mutex<Option<JoinHandle<()>>>>,
-    cancel_token: tokio_util::sync::CancellationToken,
     pub state: Arc<RwLock<TaskState>>,
     pub progress: Arc<Mutex<DownloadProgress>>,
     pub file_path: PathBuf,
@@ -76,8 +73,6 @@ impl DownloadTask {
         Self {
             id,
             url,
-            handle: Arc::new(Mutex::new(None)),
-            cancel_token: tokio_util::sync::CancellationToken::new(),
             state: Arc::new(RwLock::new(TaskState::default())),
             progress: Arc::new(Mutex::new(DownloadProgress {
                 bytes_downloaded: 0,
@@ -132,10 +127,6 @@ impl DownloadTask {
     }
 
     pub async fn cancel(&self) -> Result<()> {
-        self.cancel_token.cancel();
-        if let Some(handle) = self.handle.lock().await.take() {
-            handle.abort();
-        }
         self.transition_state(TaskState::Canceled).await
     }
     pub fn task_id(&self) -> u32 {

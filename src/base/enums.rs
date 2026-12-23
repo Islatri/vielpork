@@ -79,7 +79,7 @@ pub enum OperationType {
     ResumeTask(u32),
     CancelTask(u32),
 
-    // 系统级操作
+    // 系统级操作（预留：内置 Downloader 目前不发出这两个 OperationType）
     ChangeConcurrency(u32),
     SetRateLimit(u64),
 
